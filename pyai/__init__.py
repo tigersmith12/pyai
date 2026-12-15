@@ -29,8 +29,21 @@ from .capabilities import (
     discover_team_capabilities,
 )
 from .core import Assistant
+from .english_taxonomy import build_english_taxonomy_pack, default_pack_registry
 from .factorial_tree import EngineConfig, FactorialLogicEngine, LogicNode, PredictionResult, TrainingStats
 from .models import Action, Evaluation, GateResult, PurposeSeed, Response
+from .packs import (
+    PACK_SCHEMA_VERSION,
+    DomainPack,
+    PackCheck,
+    PackCheckResult,
+    PackRegistry,
+    PackVerification,
+    build_fts_index,
+    fts_available,
+    load_json_pack,
+    search_fts_index,
+)
 from .policy import SafetyPolicy
 from .protocol import (
     AgentEnvelope,
@@ -68,6 +81,7 @@ __all__ = [
     "Command",
     "CommandRegistry",
     "CommandSpec",
+    "DomainPack",
     "EngineConfig",
     "EntropyCritic",
     "EntropyPlanner",
@@ -81,6 +95,11 @@ __all__ = [
     "LogicNode",
     "MarkovBaseline",
     "Observation",
+    "PACK_SCHEMA_VERSION",
+    "PackCheck",
+    "PackCheckResult",
+    "PackRegistry",
+    "PackVerification",
     "Perception",
     "Predicate",
     "PredictionResult",
@@ -95,19 +114,25 @@ __all__ = [
     "ToolListResponse",
     "TrainingStats",
     "audit_agent_capabilities",
+    "build_english_taxonomy_pack",
+    "build_fts_index",
     "builtin_assistant_skills",
     "canonicalize_predicates",
     "default_command_registry",
+    "default_pack_registry",
     "discover_agent_capabilities",
     "discover_team_capabilities",
     "entropy_manager",
     "escape_delimiters",
+    "fts_available",
+    "load_json_pack",
     "minimize_context",
     "new_correlation_id",
     "perceive",
     "run_combinatorial_stress_test",
     "run_cross_entropy_benchmark",
     "run_full_benchmark",
+    "search_fts_index",
     "simulated_manager",
     "strip_reasoning_blocks",
 ]

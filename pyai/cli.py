@@ -10,10 +10,12 @@ from .agents import AgentRun, entropy_manager, minimize_context, simulated_manag
 from .benchmark import format_benchmark_report, run_full_benchmark
 from .capabilities import builtin_assistant_skills
 from .core import Assistant
+from .english_taxonomy import default_pack_registry
 from .factorial_tree import EngineConfig
 from .intent import build_purpose_seed
 from .models import Response
-from .protocol import AgentEnvelope, default_command_registry, new_correlation_id, perceive
+from .packs import load_json_pack
+from .protocol import AgentEnvelope, Command, default_command_registry, new_correlation_id, perceive
 from .sampler import SamplingConfig
 
 
@@ -25,7 +27,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--context", default="", help="optional constraints or context for this request")
     parser.add_argument(
         "--mode",
-        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark", "perceive", "capabilities"),
+        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark", "perceive", "capabilities", "packs"),
         default="logic",
         help="operating mode (default: logic)",
     )
@@ -50,6 +52,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--block-injection", action="store_true", help="halt agent runs if high-severity override or control-token triggers are detected")
     parser.add_argument("--require-skill", action="append", default=[], help="require a host-verified skill before running agents (repeatable)")
     parser.add_argument("--require-tool", action="append", default=[], help="require a host-verified tool/command before running agents (repeatable)")
+    parser.add_argument("--pack-file", action="append", default=[], help="load an extra pure-data JSON domain pack in --mode packs (repeatable)")
+    parser.add_argument("--pack-command", default="", help="invoke one read/propose command through the gated PackRegistry in --mode packs")
+    parser.add_argument("--pack-args", default="{}", help="JSON object of arguments for --pack-command")
     parser.add_argument("--json", action="store_true", help="emit structured JSON diagnostics and traces")
     return parser
 
@@ -174,6 +179,35 @@ def _inspect_capabilities(args: argparse.Namespace) -> str:
     return "\n".join(lines)
 
 
+def _run_packs_mode(args: argparse.Namespace) -> tuple[int, str]:
+    """List, verify, or safely invoke a command on registered domain packs."""
+    registry = default_pack_registry()
+    for pack_file in args.pack_file:
+        pack = load_json_pack(pack_file, provenance="user_local")
+        registry.register(pack, verify=True)
+
+    if args.pack_command:
+        try:
+            parsed_args = json.loads(args.pack_args)
+        except json.JSONDecodeError as exc:
+            err = {"status": "validation_error", "summary": f"Invalid --pack-args JSON: {exc}"}
+            return 2, json.dumps(err, indent=2, ensure_ascii=False) if args.json else err["summary"]
+        if not isinstance(parsed_args, dict):
+            err = {"status": "validation_error", "summary": "--pack-args must decode to a JSON object."}
+            return 2, json.dumps(err, indent=2, ensure_ascii=False) if args.json else err["summary"]
+        obs = registry.invoke(Command(name=args.pack_command, args=parsed_args), context=args.context)
+        if args.json:
+            return (0 if obs.status == "ok" else 2), json.dumps(obs.to_dict(), indent=2, ensure_ascii=False)
+        text = obs.summary
+        if obs.retry_hint:
+            text += f"\nhint: {obs.retry_hint}"
+        return (0 if obs.status == "ok" else 2), text
+
+    if args.json:
+        return 0, json.dumps(registry.export_report(), indent=2, ensure_ascii=False)
+    return 0, registry.format_text()
+
+
 def _respond(
     assistant: Assistant,
     args: argparse.Namespace,
@@ -222,6 +256,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "capabilities":
         print(_inspect_capabilities(args))
         return 0
+    if args.mode == "packs":
+        code, output = _run_packs_mode(args)
+        print(output)
+        return code
 
     train_text = _load_train_text(args.train_file)
     assistant = Assistant()
