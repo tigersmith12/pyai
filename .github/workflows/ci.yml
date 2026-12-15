@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "arena/**"]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Verify stdlib-only imports in pyai/
+        run: |
+          python3 -c "
+          import ast, pathlib, sys
+          stdlib = set(sys.stdlib_module_names)
+          violations = []
+          for p in sorted(pathlib.Path('pyai').glob('*.py')):
+              tree = ast.parse(p.read_text(encoding='utf-8'))
+              for node in ast.walk(tree):
+                  if isinstance(node, ast.Import):
+                      for alias in node.names:
+                          root = alias.name.split('.')[0]
+                          if root not in stdlib:
+                              violations.append((str(p), root))
+                  elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                      root = node.module.split('.')[0]
+                      if root not in stdlib:
+                          violations.append((str(p), root))
+          if violations:
+              raise SystemExit(f'Non-stdlib imports found: {violations}')
+          print('Stdlib-only check passed.')
+          "
+
+      - name: Run unit, property, and fuzz tests
+        run: python3 -m unittest discover -s tests -v
+
+      - name: Smoke-test CLI modes
+        run: |
+          python3 -m pyai "what is 17 * (8 + 2)?"
+          python3 -m pyai --mode simulated-agents "make a plan to organize my desk"
+          python3 -m pyai --mode sequence --tokenizer char --entropy-gate partition --bitmask-dedup --tokens 4 "ABABABABABABABABABAB"
+          python3 -m pyai --mode benchmark > /dev/null

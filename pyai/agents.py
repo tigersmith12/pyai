@@ -21,7 +21,7 @@ from .sampler import ExecutionHarness, GenerationTrace, SamplingConfig
 from .tokenizer import Tokenizer
 
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?i)\b(api[_-]?key|secret|password|passwd|auth[_-]?token|access[_-]?token)\s*[:=]\s*['\"]?[^\s'\"]+['\"]?"),
+    re.compile(r"(?i)\b(api[_-]?key|secret|password|passwd|(?:auth|access)[_-]?token|token)\s*[:=]\s*['\"]?[^\s'\"]+['\"]?"),
     re.compile(r"\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{12,}\b"),
 )
 _DISAGREEMENT_RE = re.compile(
