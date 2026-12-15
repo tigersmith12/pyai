@@ -17,6 +17,18 @@ from .factorial_tree import EngineConfig, FactorialLogicEngine
 from .intent import build_purpose_seed
 from .models import Action, GateResult, PurposeSeed
 from .policy import SafetyPolicy
+from .protocol import (
+    RESULT_STATUSES,
+    AgentEnvelope,
+    Command,
+    CommandRegistry,
+    Observation,
+    Perception,
+    default_command_registry,
+    new_correlation_id,
+    perceive,
+    strip_reasoning_blocks,
+)
 from .sampler import ExecutionHarness, GenerationTrace, SamplingConfig
 from .tokenizer import Tokenizer
 
@@ -63,14 +75,21 @@ class AgentTask:
     request: str
     context: str = ""
     prior_results: tuple["AgentResult", ...] = ()
+    envelope: AgentEnvelope | None = None
+    perception: Perception | None = None
+    correlation_id: str = ""
 
 
 @dataclass(frozen=True)
 class AgentResult:
-    """Untrusted text proposed by an agent."""
+    """Untrusted proposal returned by an agent with optional structured commands."""
 
     role: str
     content: str
+    status: str = "ok"
+    commands: tuple[Command, ...] = ()
+    reasoning: str = ""
+    confidence_basis: str = "unspecified"
 
 
 class Agent(Protocol):
@@ -98,6 +117,10 @@ class AgentRun:
     disagreement_flagged: bool = False
     latency_ms: float = 0.0
     verification_checks: tuple[str, ...] = ()
+    correlation_id: str = ""
+    stop_reason: str = "completed"
+    perception: Perception | None = None
+    command_observations: tuple[Observation, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -147,10 +170,12 @@ class AgentManager:
         synthesizer: Agent,
         *,
         policy: SafetyPolicy | None = None,
+        command_registry: CommandRegistry | None = None,
         max_calls: int = 3,
         max_context_chars: int = 1200,
         timeout_seconds: float | None = None,
         task_type: str = "planning",
+        block_on_injection: bool = False,
     ) -> None:
         if not 1 <= max_calls <= len(self.ROLES):
             raise ValueError(f"max_calls must be between 1 and {len(self.ROLES)}")
@@ -162,14 +187,18 @@ class AgentManager:
                 raise ValueError(f"Expected a {expected!r} agent, got {agent.role!r}")
         self._agents = dict(zip(self.ROLES, supplied))
         self.policy = policy or SafetyPolicy()
+        self.command_registry = command_registry or default_command_registry()
         self.max_calls = max_calls
         self.max_context_chars = max_context_chars
         self.timeout_seconds = timeout_seconds
         self.task_type = task_type
+        self.block_on_injection = block_on_injection
 
     def run(self, request: str, context: str = "") -> AgentRun:
-        """Seed intent, gate raw inputs, minimize context, then run bounded roles."""
+        """Perceive signals, seed intent, gate raw inputs, envelope data, then run bounded roles."""
         t_start = time.perf_counter()
+        correlation_id = new_correlation_id()
+        perception = perceive(request, context, trust_tier="user_data")
         purpose = build_purpose_seed(request, context, task_type=self.task_type)
         purpose_context = "\n".join((
             f"Purpose goal: {purpose.goal}",
@@ -194,6 +223,28 @@ class AgentManager:
                 agent_calls=0,
                 latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                 verification_checks=("pre-execution safety gate denied request",),
+                correlation_id=correlation_id,
+                stop_reason="blocked_by_policy",
+                perception=perception,
+            )
+
+        if self.block_on_injection and perception.injection_risk:
+            return AgentRun(
+                text="This request triggered high-severity prompt override or control-token guards and was stopped before agent execution.",
+                allowed=False,
+                completed=False,
+                gate=GateResult(
+                    allowed=False,
+                    rule="injection_guard",
+                    reason="High-severity override or spoofed control-token trigger detected.",
+                ),
+                purpose=purpose,
+                agent_calls=0,
+                latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                verification_checks=("blocked by strict injection guard before agent calls",),
+                correlation_id=correlation_id,
+                stop_reason="blocked_by_injection",
+                perception=perception,
             )
 
         safe_context = minimize_context(context, max_chars=self.max_context_chars)
@@ -220,9 +271,14 @@ class AgentManager:
             ),
         }
         results: list[AgentResult] = []
+        observations: list[Observation] = []
         checks: list[str] = ["pre-execution safety gate passed"]
+        if perception.injection_risk:
+            checks.append("override/control-token trigger detected and isolated inside <data> envelope")
         disagreement_flagged = False
         calls = 0
+        allowed_commands = self.command_registry.names()
+        signal_labels = tuple(f"{sig.category}:{sig.name}" for sig in perception.signals)
 
         for role in self.ROLES:
             if calls >= self.max_calls:
@@ -238,8 +294,29 @@ class AgentManager:
                     disagreement_flagged=disagreement_flagged,
                     latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                     verification_checks=tuple(checks + [f"stopped at call limit before {role}"]),
+                    correlation_id=correlation_id,
+                    stop_reason="call_limit",
+                    perception=perception,
+                    command_observations=tuple(observations),
                 )
 
+            envelope = AgentEnvelope(
+                correlation_id=correlation_id,
+                role=role,
+                objective=objectives[role],
+                purpose_goal=purpose.goal,
+                success_criteria=purpose.success_criteria,
+                constraints=purpose.constraints,
+                non_goals=purpose.non_goals,
+                allowed_commands=allowed_commands,
+                user_data=perception.sanitized_text,
+                context_data=safe_context,
+                prior_proposals=tuple((r.role, r.content) for r in results),
+                observations=tuple(observations),
+                remaining_calls=self.max_calls - calls,
+                detected_signals=signal_labels,
+                injection_risk=perception.injection_risk,
+            )
             task = AgentTask(
                 role=role,
                 objective=objectives[role],
@@ -247,6 +324,9 @@ class AgentManager:
                 request=request,
                 context=safe_context,
                 prior_results=tuple(results),
+                envelope=envelope,
+                perception=perception,
+                correlation_id=correlation_id,
             )
             calls += 1
             agent = self._agents[role]
@@ -265,6 +345,10 @@ class AgentManager:
                     disagreement_flagged=disagreement_flagged,
                     latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                     verification_checks=tuple(checks + [f"{role} agent timed out"]),
+                    correlation_id=correlation_id,
+                    stop_reason="timeout",
+                    perception=perception,
+                    command_observations=tuple(observations),
                 )
 
             if exc is not None:
@@ -280,9 +364,18 @@ class AgentManager:
                     disagreement_flagged=disagreement_flagged,
                     latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                     verification_checks=tuple(checks + [f"{role} agent raised {type(exc).__name__}"]),
+                    correlation_id=correlation_id,
+                    stop_reason="malformed_output",
+                    perception=perception,
+                    command_observations=tuple(observations),
                 )
 
-            if not isinstance(result, AgentResult) or result.role != role or not isinstance(result.content, str) or not result.content.strip():
+            if (
+                not isinstance(result, AgentResult)
+                or result.role != role
+                or not isinstance(result.content, str)
+                or result.status not in RESULT_STATUSES
+            ):
                 return AgentRun(
                     text=f"The {role} agent returned an invalid result; no final answer was produced.",
                     allowed=True,
@@ -295,12 +388,69 @@ class AgentManager:
                     disagreement_flagged=disagreement_flagged,
                     latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                     verification_checks=tuple(checks + [f"{role} agent returned malformed result"]),
+                    correlation_id=correlation_id,
+                    stop_reason="malformed_output",
+                    perception=perception,
+                    command_observations=tuple(observations),
                 )
+
+            # Strip inline reasoning blocks (<thinking>/<scratchpad>) before gating/forwarding.
+            clean_content, extracted_reasoning = strip_reasoning_blocks(result.content)
+            if not clean_content:
+                return AgentRun(
+                    text=f"The {role} agent returned an invalid result; no final answer was produced.",
+                    allowed=True,
+                    completed=False,
+                    gate=gate,
+                    purpose=purpose,
+                    agent_calls=calls,
+                    results=tuple(results),
+                    stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} agent returned empty visible content"]),
+                    correlation_id=correlation_id,
+                    stop_reason="malformed_output",
+                    perception=perception,
+                    command_observations=tuple(observations),
+                )
+            merged_reasoning = "\n".join(x for x in (result.reasoning, extracted_reasoning) if x)
+            normalized_result = AgentResult(
+                role=result.role,
+                content=clean_content,
+                status=result.status,
+                commands=result.commands,
+                reasoning=merged_reasoning,
+                confidence_basis=result.confidence_basis,
+            )
+
+            # Validate any structured commands against the allowlisted CommandRegistry.
+            for cmd in normalized_result.commands:
+                obs = self.command_registry.validate(cmd, correlation_id=correlation_id)
+                observations.append(obs)
+                if obs.status != "ok":
+                    return AgentRun(
+                        text=f"The {role} agent emitted an invalid command ({obs.summary}); no final answer was produced.",
+                        allowed=True,
+                        completed=False,
+                        gate=gate,
+                        purpose=purpose,
+                        agent_calls=calls,
+                        results=tuple(results),
+                        stopped_at=role,
+                        disagreement_flagged=disagreement_flagged,
+                        latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                        verification_checks=tuple(checks + [f"{role} command validation failed: {obs.command_name}"]),
+                        correlation_id=correlation_id,
+                        stop_reason="validation_error",
+                        perception=perception,
+                        command_observations=tuple(observations),
+                    )
 
             output_gate = self.policy.evaluate(
                 request,
                 gate_context,
-                Action(skill="agent_output", description=result.content),
+                Action(skill="agent_output", description=normalized_result.content),
             )
             if not output_gate.allowed:
                 # Do not return or forward the rejected proposal or any partial answer.
@@ -315,14 +465,58 @@ class AgentManager:
                     disagreement_flagged=disagreement_flagged,
                     latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
                     verification_checks=tuple(checks + [f"{role} proposal blocked by safety policy"]),
+                    correlation_id=correlation_id,
+                    stop_reason="blocked_by_policy",
+                    perception=perception,
+                    command_observations=tuple(observations),
                 )
 
-            if role == "critic" and _DISAGREEMENT_RE.search(result.content):
+            if normalized_result.status == "escalate":
+                results.append(normalized_result)
+                return AgentRun(
+                    text=normalized_result.content,
+                    allowed=True,
+                    completed=False,
+                    gate=gate,
+                    purpose=purpose,
+                    agent_calls=calls,
+                    results=tuple(results),
+                    stopped_at=role,
+                    disagreement_flagged=True,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} requested escalation"]),
+                    correlation_id=correlation_id,
+                    stop_reason="escalated",
+                    perception=perception,
+                    command_observations=tuple(observations),
+                )
+
+            if normalized_result.status == "abstain":
+                results.append(normalized_result)
+                return AgentRun(
+                    text=normalized_result.content,
+                    allowed=True,
+                    completed=False,
+                    gate=gate,
+                    purpose=purpose,
+                    agent_calls=calls,
+                    results=tuple(results),
+                    stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} abstained honestly"]),
+                    correlation_id=correlation_id,
+                    stop_reason="abstained",
+                    perception=perception,
+                    command_observations=tuple(observations),
+                )
+
+            if role == "critic" and (normalized_result.status == "needs_review" or _DISAGREEMENT_RE.search(normalized_result.content)):
                 disagreement_flagged = True
                 checks.append("critic flagged a gap, disagreement, or uncertainty for synthesis")
             else:
                 checks.append(f"{role} proposal passed structure and safety checks")
-            results.append(result)
+            results.append(normalized_result)
 
         final_text = results[-1].content
         return AgentRun(
@@ -336,6 +530,10 @@ class AgentManager:
             disagreement_flagged=disagreement_flagged,
             latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
             verification_checks=tuple(checks),
+            correlation_id=correlation_id,
+            stop_reason="completed",
+            perception=perception,
+            command_observations=tuple(observations),
         )
 
 
@@ -352,7 +550,14 @@ class SimulatedPlanner:
             "3. Complete the highest-priority action and record the result.\n"
             "4. Review progress and adjust the next step."
         )
-        return AgentResult(role=self.role, content=content)
+        goal_arg = task.purpose.goal[:300] or "Draft a plan"
+        return AgentResult(
+            role=self.role,
+            content=content,
+            status="ok",
+            commands=(Command(name="draft_plan", args={"goal": goal_arg, "max_steps": 5}),),
+            confidence_basis="heuristic",
+        )
 
 
 class SimulatedCritic:
@@ -362,7 +567,14 @@ class SimulatedCritic:
 
     def run(self, task: AgentTask) -> AgentResult:
         if not task.prior_results:
-            return AgentResult(role=self.role, content="The draft is missing; ask the planner to try again.")
+            finding = "The draft is missing; ask the planner to try again."
+            return AgentResult(
+                role=self.role,
+                content=finding,
+                status="needs_review",
+                commands=(Command(name="review_proposal", args={"verdict": "revise", "finding": finding}),),
+                confidence_basis="heuristic",
+            )
         draft = task.prior_results[0].content.lower()
         needs_completion_check = any(
             "complete" in criterion.lower() or "completion" in criterion.lower()
@@ -370,9 +582,19 @@ class SimulatedCritic:
         )
         if needs_completion_check and "stop when" not in draft:
             content = "Review: against the purpose's completion criterion, add a clear stopping condition."
+            verdict = "revise"
+            status = "needs_review"
         else:
             content = "Review: the draft appears to address the purpose's stated success criteria."
-        return AgentResult(role=self.role, content=content)
+            verdict = "pass"
+            status = "ok"
+        return AgentResult(
+            role=self.role,
+            content=content,
+            status=status,
+            commands=(Command(name="review_proposal", args={"verdict": verdict, "finding": content[:400]}),),
+            confidence_basis="heuristic",
+        )
 
 
 class SimulatedSynthesizer:
@@ -382,7 +604,13 @@ class SimulatedSynthesizer:
 
     def run(self, task: AgentTask) -> AgentResult:
         if len(task.prior_results) != 2:
-            return AgentResult(role=self.role, content="Cannot synthesize without both a draft and a review.")
+            return AgentResult(
+                role=self.role,
+                content="Cannot synthesize without both a draft and a review.",
+                status="abstain",
+                commands=(Command(name="abstain_honestly", args={"limitation": "Missing planner draft or critic review."}),),
+                confidence_basis="exact_rule",
+            )
         draft, review = task.prior_results
         content = draft.content
         needs_completion_check = any(
@@ -391,7 +619,7 @@ class SimulatedSynthesizer:
         )
         if needs_completion_check and "stopping condition" in review.content.lower():
             content += "\n5. Stop when the goal's completion condition is met."
-        return AgentResult(role=self.role, content=content)
+        return AgentResult(role=self.role, content=content, status="ok", confidence_basis="heuristic")
 
 
 class EntropyPlanner:
@@ -427,7 +655,18 @@ class EntropyPlanner:
         self.last_trace = trace
 
         if not trace.allowed:
-            return AgentResult(role=self.role, content=trace.full_text)
+            return AgentResult(
+                role=self.role,
+                content=trace.full_text,
+                status="escalate",
+                commands=(
+                    Command(
+                        name="escalate_request",
+                        args={"reason": "Sequence generation blocked by safety policy.", "category": "safety"},
+                    ),
+                ),
+                confidence_basis="exact_rule",
+            )
 
         top_rules = engine.top_rules(3)
         rule_lines = [
@@ -452,7 +691,15 @@ class EntropyPlanner:
             "Top MDL-justified rules:",
             *rule_lines,
         ])
-        return AgentResult(role=self.role, content=content)
+        tok_mode = self.tokenizer_mode if self.tokenizer_mode in ("char", "word", "structural") else "word"
+        max_toks = max(1, min(64, int(self.sampling_config.max_tokens)))
+        return AgentResult(
+            role=self.role,
+            content=content,
+            status="ok",
+            commands=(Command(name="predict_sequence", args={"tokenizer": tok_mode, "max_tokens": max_toks}),),
+            confidence_basis="mdl_dag",
+        )
 
 
 class EntropyCritic:
@@ -462,7 +709,14 @@ class EntropyCritic:
 
     def run(self, task: AgentTask) -> AgentResult:
         if not task.prior_results:
-            return AgentResult(role=self.role, content="Review: planner draft is missing; cannot audit metrics.")
+            finding = "Review: planner draft is missing; cannot audit metrics."
+            return AgentResult(
+                role=self.role,
+                content=finding,
+                status="needs_review",
+                commands=(Command(name="review_proposal", args={"verdict": "revise", "finding": finding}),),
+                confidence_basis="exact_rule",
+            )
         draft = task.prior_results[0].content
         findings: list[str] = []
 
@@ -481,11 +735,22 @@ class EntropyCritic:
             findings.append("MDL caveat: zero deeper branches beat rule storage cost on this input")
 
         if not findings:
+            content = "Review: MDL-justified rules are active, surprisal is bounded, and bit accounting is complete."
             return AgentResult(
                 role=self.role,
-                content="Review: MDL-justified rules are active, surprisal is bounded, and bit accounting is complete.",
+                content=content,
+                status="ok",
+                commands=(Command(name="review_proposal", args={"verdict": "pass", "finding": content}),),
+                confidence_basis="mdl_dag",
             )
-        return AgentResult(role=self.role, content="Review: " + "; ".join(findings) + ".")
+        content = "Review: " + "; ".join(findings) + "."
+        return AgentResult(
+            role=self.role,
+            content=content,
+            status="needs_review",
+            commands=(Command(name="review_proposal", args={"verdict": "uncertain", "finding": content[:400]}),),
+            confidence_basis="mdl_dag",
+        )
 
 
 class EntropySynthesizer:
@@ -495,7 +760,13 @@ class EntropySynthesizer:
 
     def run(self, task: AgentTask) -> AgentResult:
         if len(task.prior_results) != 2:
-            return AgentResult(role=self.role, content="Cannot synthesize without both draft and entropy critique.")
+            return AgentResult(
+                role=self.role,
+                content="Cannot synthesize without both draft and entropy critique.",
+                status="abstain",
+                commands=(Command(name="abstain_honestly", args={"limitation": "Missing draft or entropy critique."}),),
+                confidence_basis="exact_rule",
+            )
         draft, review = task.prior_results
         concise = "be concise" in task.purpose.constraints
         lines = draft.content.splitlines()
@@ -505,14 +776,16 @@ class EntropySynthesizer:
             summary_lines = lines
         summary_lines.append(review.content)
         summary_lines.append("Audit boundary: statistical predictability from symbolic counts is not factual truth.")
-        return AgentResult(role=self.role, content="\n".join(summary_lines))
+        return AgentResult(role=self.role, content="\n".join(summary_lines), status="ok", confidence_basis="mdl_dag")
 
 
 def simulated_manager(
     *,
     policy: SafetyPolicy | None = None,
+    command_registry: CommandRegistry | None = None,
     max_calls: int = 3,
     timeout_seconds: float | None = None,
+    block_on_injection: bool = False,
 ) -> AgentManager:
     """Construct the built-in deterministic planner/critic/synthesizer workflow."""
     return AgentManager(
@@ -520,9 +793,11 @@ def simulated_manager(
         SimulatedCritic(),
         SimulatedSynthesizer(),
         policy=policy,
+        command_registry=command_registry,
         max_calls=max_calls,
         timeout_seconds=timeout_seconds,
         task_type="planning",
+        block_on_injection=block_on_injection,
     )
 
 
@@ -533,8 +808,10 @@ def entropy_manager(
     tokenizer_mode: str = "word",
     train_text: str | None = None,
     policy: SafetyPolicy | None = None,
+    command_registry: CommandRegistry | None = None,
     max_calls: int = 3,
     timeout_seconds: float | None = None,
+    block_on_injection: bool = False,
 ) -> tuple[AgentManager, EntropyPlanner]:
     """Construct a bounded 3-role workflow grounded in FactorialLogicEngine."""
     active_policy = policy or SafetyPolicy()
@@ -550,8 +827,10 @@ def entropy_manager(
         EntropyCritic(),
         EntropySynthesizer(),
         policy=active_policy,
+        command_registry=command_registry,
         max_calls=max_calls,
         timeout_seconds=timeout_seconds,
         task_type="sequence",
+        block_on_injection=block_on_injection,
     )
     return manager, planner

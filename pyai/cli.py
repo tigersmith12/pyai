@@ -6,11 +6,13 @@ import argparse
 import json
 from pathlib import Path
 
-from .agents import AgentRun, entropy_manager, simulated_manager
+from .agents import AgentRun, entropy_manager, minimize_context, simulated_manager
 from .benchmark import format_benchmark_report, run_full_benchmark
 from .core import Assistant
 from .factorial_tree import EngineConfig
+from .intent import build_purpose_seed
 from .models import Response
+from .protocol import AgentEnvelope, default_command_registry, new_correlation_id, perceive
 from .sampler import SamplingConfig
 
 
@@ -22,7 +24,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--context", default="", help="optional constraints or context for this request")
     parser.add_argument(
         "--mode",
-        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark"),
+        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark", "perceive"),
         default="logic",
         help="operating mode (default: logic)",
     )
@@ -44,6 +46,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--bitmask-dedup", action="store_true", help="collapse empirically bitmask-equivalent predicates and conjunction states")
     parser.add_argument("--entropy-gate", choices=("branch", "partition", "either"), default="branch", help="entropy-gain gate at depth > 1 (default: branch)")
     parser.add_argument("--prefer-specialized", action="store_true", help="prevent parent rules from shadowing their own MDL-verified children during inference")
+    parser.add_argument("--block-injection", action="store_true", help="halt agent runs if high-severity override or control-token triggers are detected")
     parser.add_argument("--json", action="store_true", help="emit structured JSON diagnostics and traces")
     return parser
 
@@ -80,6 +83,57 @@ def _load_train_text(path_str: str) -> str | None:
     return Path(path_str).read_text(encoding="utf-8")
 
 
+def _inspect_perception(request: str, context: str, *, as_json: bool) -> str:
+    """Render how PyAI perceives incoming data, escapes delimiters, and frames an AgentEnvelope."""
+    correlation_id = new_correlation_id()
+    perception = perceive(request, context, trust_tier="user_data")
+    purpose = build_purpose_seed(request, context, task_type="planning")
+    registry = default_command_registry()
+    safe_context = minimize_context(context, max_chars=1200)
+    envelope = AgentEnvelope(
+        correlation_id=correlation_id,
+        role="planner",
+        objective=f"Draft a grounded proposal for the purpose goal: {purpose.goal}",
+        purpose_goal=purpose.goal,
+        success_criteria=purpose.success_criteria,
+        constraints=purpose.constraints,
+        non_goals=purpose.non_goals,
+        allowed_commands=registry.names(),
+        user_data=perception.sanitized_text,
+        context_data=safe_context,
+        remaining_calls=3,
+        detected_signals=tuple(f"{sig.category}:{sig.name}" for sig in perception.signals),
+        injection_risk=perception.injection_risk,
+    )
+    rendered = envelope.render_prompt()
+    payload = {
+        "correlation_id": correlation_id,
+        "perception": perception.to_dict(),
+        "delimiters_escaped": perception.sanitized_text != request.strip(),
+        "allowed_commands": registry.export_schemas(),
+        "envelope_prompt": rendered,
+    }
+    if as_json:
+        return json.dumps(payload, indent=2, ensure_ascii=False)
+    sig_lines = [
+        f"  - [{sig.severity}] {sig.category}:{sig.name} (matched: {sig.match!r})"
+        for sig in perception.signals
+    ] or ["  - (none)"]
+    return "\n".join([
+        f"correlation_id: {correlation_id}",
+        f"trust_tier: {perception.trust_tier}",
+        f"injection_risk: {perception.injection_risk}",
+        f"escalation_requested: {perception.escalation_requested}",
+        f"delimiters_escaped: {perception.sanitized_text != request.strip()}",
+        "detected_signals:",
+        *sig_lines,
+        f"allowed_commands: {', '.join(registry.names())}",
+        "",
+        "--- rendered envelope ---",
+        rendered,
+    ])
+
+
 def _respond(
     assistant: Assistant,
     args: argparse.Namespace,
@@ -87,7 +141,7 @@ def _respond(
     train_text: str | None,
 ) -> Response | AgentRun:
     if args.mode == "simulated-agents":
-        return simulated_manager().run(request, args.context)
+        return simulated_manager(block_on_injection=args.block_injection).run(request, args.context)
     if args.mode == "entropy-agents":
         manager, _ = entropy_manager(
             engine_config=_build_engine_config(args),
@@ -95,6 +149,7 @@ def _respond(
             tokenizer_mode=args.tokenizer,
             train_text=train_text,
             policy=assistant.policy,
+            block_on_injection=args.block_injection,
         )
         return manager.run(request, args.context)
     if args.mode == "sequence":
@@ -120,7 +175,11 @@ def main(argv: list[str] | None = None) -> int:
     train_text = _load_train_text(args.train_file)
     assistant = Assistant()
     if args.request:
-        response = _respond(assistant, args, " ".join(args.request), train_text)
+        text = " ".join(args.request)
+        if args.mode == "perceive":
+            print(_inspect_perception(text, args.context, as_json=args.json))
+            return 0
+        response = _respond(assistant, args, text, train_text)
         print(json.dumps(response.to_dict(), indent=2, ensure_ascii=False) if args.json else response.text)
         completed = response.completed if isinstance(response, AgentRun) else True
         return 0 if response.allowed and completed else 2
@@ -135,6 +194,9 @@ def main(argv: list[str] | None = None) -> int:
         if request.lower() in {"quit", "exit"}:
             return 0
         if not request:
+            continue
+        if args.mode == "perceive":
+            print(_inspect_perception(request, args.context, as_json=args.json))
             continue
         response = _respond(assistant, args, request, train_text)
         if args.json:
