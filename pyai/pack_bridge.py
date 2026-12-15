@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import re
 
-from .agents import AgentManager, AgentResult, AgentTask, SimulatedCritic, SimulatedPlanner, SimulatedSynthesizer
+from .agent_core import AgentManager, AgentResult, AgentTask
+from .agents_simulated import SimulatedCritic, SimulatedPlanner, SimulatedSynthesizer
 from .capabilities import AgentCapabilityCard, SkillDescriptor
 from .packs import PackRegistry
 from .policy import SafetyPolicy

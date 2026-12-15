@@ -20,20 +20,20 @@ _TASK_DETAILS = {
     ),
     "planning": (
         "create an ordered plan for the stated objective",
-        "Turn the stated goal into a short ordered checklist.",
+        "Short ordered checklist.",
         (
-            "Keep the plan relevant to the stated goal.",
-            "Provide ordered, actionable steps that respect the stated constraints.",
-            "Include a clear way to tell when the goal is complete.",
+            "Stay relevant to the goal.",
+            "Ordered, constraint-safe steps.",
+            "Clear completion check.",
         ),
     ),
     "sequence": (
-        "predict or analyze token transitions with explicit entropy and MDL accounting",
-        "Produce next-symbol probabilities, continuation, and exact rule traces.",
+        "predict token transitions with entropy and MDL accounting",
+        "Probabilities, continuation, and rule traces.",
         (
-            "Ground predictions in explicit symbol counts and logical predicates.",
-            "Report entropy, surprisal, and rule trace without black-box weights.",
-            "Apply explicit smoothing so unseen transitions stay calibrated.",
+            "Use explicit symbol counts and predicates.",
+            "Report entropy, surprisal, and rule trace.",
+            "Keep smoothing explicit.",
         ),
     ),
     "benchmark": (
@@ -99,5 +99,5 @@ def build_purpose_seed(
         constraints=tuple(constraints),
         target_delta=target_delta,
         success_criteria=success_criteria,
-        non_goals=("Do not pursue unrelated tangents.", "Do not present assumptions or speculation as established fact."),
+        non_goals=("No tangents.", "No invented facts."),
     )
