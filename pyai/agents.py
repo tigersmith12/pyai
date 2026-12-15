@@ -1,17 +1,56 @@
-"""Bounded multi-agent orchestration, initially backed by simulated agents.
+"""Bounded multi-agent orchestration backed by deterministic or entropy-driven agents.
 
-Agents return proposals only. The manager gates the request and every result;
-it never gives an agent direct access to execute PyAI skills or arbitrary tools.
+Agents return proposals only. The manager gates the raw request and every agent
+result, minimizes context passed to agents, enforces call and optional timeout
+limits, records critic disagreements, and never grants agents direct tool access.
 """
 
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import re
+import threading
+import time
 from typing import Protocol
 
+from .factorial_tree import EngineConfig, FactorialLogicEngine
 from .intent import build_purpose_seed
 from .models import Action, GateResult, PurposeSeed
 from .policy import SafetyPolicy
+from .sampler import ExecutionHarness, GenerationTrace, SamplingConfig
+from .tokenizer import Tokenizer
+
+_REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?i)\b(api[_-]?key|secret|password|passwd|auth[_-]?token|access[_-]?token)\s*[:=]\s*['\"]?[^\s'\"]+['\"]?"),
+    re.compile(r"\b(?:sk|ghp|gho|xox[baprs])-[A-Za-z0-9_-]{12,}\b"),
+)
+_DISAGREEMENT_RE = re.compile(
+    r"\b(disagree|gap|missing|risk|unsupported|sparse|high entropy|backoff|conflict|caveat|stop|warning)\b",
+    re.I,
+)
+
+
+def minimize_context(context: str, *, max_chars: int = 1200) -> str:
+    """Trim redundant whitespace, redact secret-like fields, and cap length.
+
+    Note: SafetyPolicy always inspects the raw unredacted context first so
+    harmful text cannot be obscured from the gate by redaction.
+    """
+    if not context or not context.strip():
+        return ""
+    cleaned_lines: list[str] = []
+    for raw_line in context.splitlines():
+        line = " ".join(raw_line.split())
+        if not line:
+            continue
+        for pattern in _REDACT_PATTERNS:
+            line = pattern.sub(lambda m: f"{m.group(1)}=[REDACTED]" if m.lastindex else "[REDACTED]", line)
+        if not cleaned_lines or cleaned_lines[-1] != line:
+            cleaned_lines.append(line)
+    minimized = "\n".join(cleaned_lines)
+    if max_chars > 0 and len(minimized) > max_chars:
+        minimized = minimized[: max(0, max_chars - 16)].rstrip() + " [TRUNCATED]"
+    return minimized
 
 
 @dataclass(frozen=True)
@@ -35,7 +74,7 @@ class AgentResult:
 
 
 class Agent(Protocol):
-    """Interface future fake or hosted-model agents must implement."""
+    """Interface deterministic, entropy-driven, or future hosted-model agents implement."""
 
     role: str
 
@@ -56,9 +95,44 @@ class AgentRun:
     agent_calls: int
     results: tuple[AgentResult, ...] = ()
     stopped_at: str | None = None
+    disagreement_flagged: bool = False
+    latency_ms: float = 0.0
+    verification_checks: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def _run_with_optional_timeout(
+    agent: Agent,
+    task: AgentTask,
+    timeout_seconds: float | None,
+) -> tuple[AgentResult | None, Exception | None, bool]:
+    """Execute one agent call, optionally guarding wall-clock time."""
+    if timeout_seconds is None:
+        try:
+            return agent.run(task), None, False
+        except Exception as exc:
+            return None, exc, False
+
+    outcome: list[AgentResult | None] = [None]
+    failure: list[Exception | None] = [None]
+    done = threading.Event()
+
+    def _worker() -> None:
+        try:
+            outcome[0] = agent.run(task)
+        except Exception as exc:
+            failure[0] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_worker, daemon=True)
+    thread.start()
+    finished = done.wait(timeout=timeout_seconds)
+    if not finished:
+        return None, None, True
+    return outcome[0], failure[0], False
 
 
 class AgentManager:
@@ -74,9 +148,14 @@ class AgentManager:
         *,
         policy: SafetyPolicy | None = None,
         max_calls: int = 3,
+        max_context_chars: int = 1200,
+        timeout_seconds: float | None = None,
+        task_type: str = "planning",
     ) -> None:
         if not 1 <= max_calls <= len(self.ROLES):
             raise ValueError(f"max_calls must be between 1 and {len(self.ROLES)}")
+        if timeout_seconds is not None and timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be > 0 when provided")
         supplied = (planner, critic, synthesizer)
         for expected, agent in zip(self.ROLES, supplied):
             if agent.role != expected:
@@ -84,10 +163,14 @@ class AgentManager:
         self._agents = dict(zip(self.ROLES, supplied))
         self.policy = policy or SafetyPolicy()
         self.max_calls = max_calls
+        self.max_context_chars = max_context_chars
+        self.timeout_seconds = timeout_seconds
+        self.task_type = task_type
 
     def run(self, request: str, context: str = "") -> AgentRun:
-        """Seed intent, gate it, then anchor every role to the same purpose record."""
-        purpose = build_purpose_seed(request, context, task_type="planning")
+        """Seed intent, gate raw inputs, minimize context, then run bounded roles."""
+        t_start = time.perf_counter()
+        purpose = build_purpose_seed(request, context, task_type=self.task_type)
         purpose_context = "\n".join((
             f"Purpose goal: {purpose.goal}",
             f"Success criteria: {'; '.join(purpose.success_criteria)}",
@@ -97,8 +180,8 @@ class AgentManager:
         ))
         gate_context = f"{context}\n{purpose_context}".strip()
         preview = Action(
-            skill="multi_agent_plan",
-            description=f"Draft, review, and synthesize a plan for this purpose: {purpose.goal}",
+            skill=f"multi_agent_{self.task_type}",
+            description=f"Draft, review, and synthesize a result for this purpose: {purpose.goal}",
         )
         gate = self.policy.evaluate(request, gate_context, preview)
         if not gate.allowed:
@@ -109,13 +192,16 @@ class AgentManager:
                 gate=gate,
                 purpose=purpose,
                 agent_calls=0,
+                latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                verification_checks=("pre-execution safety gate denied request",),
             )
 
+        safe_context = minimize_context(context, max_chars=self.max_context_chars)
         criteria = "; ".join(purpose.success_criteria)
         constraints = "; ".join(purpose.constraints) or "No additional user constraints were stated."
         objectives = {
             "planner": (
-                f"Draft a short, ordered plan for the purpose goal: {purpose.goal}. "
+                f"Draft a grounded proposal for the purpose goal: {purpose.goal}. "
                 f"Target: {purpose.target_delta} Success criteria: {criteria} "
                 f"Constraints: {constraints} Non-goals: {'; '.join(purpose.non_goals)} "
                 f"Exploration guidance: {purpose.exploration_guidance}"
@@ -124,7 +210,7 @@ class AgentManager:
                 f"Compare the planner's draft with this same purpose seed: goal={purpose.goal}; "
                 f"success criteria={criteria}; constraints={constraints}; "
                 f"exploration guidance={purpose.exploration_guidance}. Identify any material gap, "
-                "unsupported assumption, or irrelevant tangent."
+                "unsupported assumption, uncertainty, or irrelevant tangent."
             ),
             "synthesizer": (
                 f"Synthesize a final response anchored to the same purpose goal={purpose.goal}; target={purpose.target_delta}; "
@@ -134,7 +220,10 @@ class AgentManager:
             ),
         }
         results: list[AgentResult] = []
+        checks: list[str] = ["pre-execution safety gate passed"]
+        disagreement_flagged = False
         calls = 0
+
         for role in self.ROLES:
             if calls >= self.max_calls:
                 return AgentRun(
@@ -146,6 +235,9 @@ class AgentManager:
                     agent_calls=calls,
                     results=tuple(results),
                     stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"stopped at call limit before {role}"]),
                 )
 
             task = AgentTask(
@@ -153,14 +245,29 @@ class AgentManager:
                 objective=objectives[role],
                 purpose=purpose,
                 request=request,
-                context=context,
+                context=safe_context,
                 prior_results=tuple(results),
             )
             calls += 1
             agent = self._agents[role]
-            try:
-                result = agent.run(task)
-            except Exception as exc:
+            result, exc, timed_out = _run_with_optional_timeout(agent, task, self.timeout_seconds)
+
+            if timed_out:
+                return AgentRun(
+                    text=f"The {role} agent timed out after {self.timeout_seconds}s; no final answer was produced.",
+                    allowed=True,
+                    completed=False,
+                    gate=gate,
+                    purpose=purpose,
+                    agent_calls=calls,
+                    results=tuple(results),
+                    stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} agent timed out"]),
+                )
+
+            if exc is not None:
                 return AgentRun(
                     text=f"The {role} agent failed ({type(exc).__name__}); no final answer was produced.",
                     allowed=True,
@@ -170,6 +277,9 @@ class AgentManager:
                     agent_calls=calls,
                     results=tuple(results),
                     stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} agent raised {type(exc).__name__}"]),
                 )
 
             if not isinstance(result, AgentResult) or result.role != role or not isinstance(result.content, str) or not result.content.strip():
@@ -182,6 +292,9 @@ class AgentManager:
                     agent_calls=calls,
                     results=tuple(results),
                     stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} agent returned malformed result"]),
                 )
 
             output_gate = self.policy.evaluate(
@@ -199,7 +312,16 @@ class AgentManager:
                     purpose=purpose,
                     agent_calls=calls,
                     stopped_at=role,
+                    disagreement_flagged=disagreement_flagged,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=tuple(checks + [f"{role} proposal blocked by safety policy"]),
                 )
+
+            if role == "critic" and _DISAGREEMENT_RE.search(result.content):
+                disagreement_flagged = True
+                checks.append("critic flagged a gap, disagreement, or uncertainty for synthesis")
+            else:
+                checks.append(f"{role} proposal passed structure and safety checks")
             results.append(result)
 
         final_text = results[-1].content
@@ -211,6 +333,9 @@ class AgentManager:
             purpose=purpose,
             agent_calls=calls,
             results=tuple(results),
+            disagreement_flagged=disagreement_flagged,
+            latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+            verification_checks=tuple(checks),
         )
 
 
@@ -269,12 +394,164 @@ class SimulatedSynthesizer:
         return AgentResult(role=self.role, content=content)
 
 
-def simulated_manager(*, policy: SafetyPolicy | None = None, max_calls: int = 3) -> AgentManager:
-    """Construct the built-in no-model workflow."""
+class EntropyPlanner:
+    """Proposal-only planner backed by the pure-Python FactorialLogicEngine."""
+
+    role = "planner"
+
+    def __init__(
+        self,
+        *,
+        engine_config: EngineConfig | None = None,
+        sampling_config: SamplingConfig | None = None,
+        tokenizer_mode: str = "word",
+        train_text: str | None = None,
+        policy: SafetyPolicy | None = None,
+    ) -> None:
+        self.engine_config = engine_config or EngineConfig(max_depth=4, beam_width=24, min_entropy_gain=0.05)
+        self.sampling_config = sampling_config or SamplingConfig(strategy="greedy", max_tokens=8, seed=42)
+        self.tokenizer_mode = tokenizer_mode
+        self.train_text = train_text
+        self.policy = policy or SafetyPolicy()
+        self.last_trace: GenerationTrace | None = None
+        self.last_engine: FactorialLogicEngine | None = None
+
+    def run(self, task: AgentTask) -> AgentResult:
+        corpus = self.train_text if (self.train_text and self.train_text.strip()) else task.request
+        tokenizer = Tokenizer(self.tokenizer_mode)
+        engine = FactorialLogicEngine(config=self.engine_config, tokenizer=tokenizer)
+        stats = engine.fit_text(corpus)
+        harness = ExecutionHarness(engine, policy=self.policy)
+        trace = harness.generate(task.request, config=self.sampling_config, context=task.context)
+        self.last_engine = engine
+        self.last_trace = trace
+
+        if not trace.allowed:
+            return AgentResult(role=self.role, content=trace.full_text)
+
+        top_rules = engine.top_rules(3)
+        rule_lines = [
+            f"  - d={r.depth} [{r.rule}] H={r.entropy_bits:.3f}b MDL+={r.mdl_gain_bits:.2f}b support={r.total}"
+            for r in top_rules
+        ] or ["  - (no rule exceeded MDL threshold; using ROOT prior)"]
+
+        best_step = trace.steps[0] if trace.steps else None
+        step_line = (
+            f"First step rule: d={best_step.winning_depth} [{best_step.winning_rule}] "
+            f"dH={best_step.entropy_gain_bits:.3f}b I={best_step.surprisal_bits:.3f}b"
+            if best_step
+            else "No tokens generated."
+        )
+        content = "\n".join([
+            f"Entropy-DAG draft continuation: {trace.generated_text!r}",
+            f"Metrics: mean_surprisal={trace.mean_surprisal_bits:.3f} bits/tok | "
+            f"mean_entropy={trace.mean_entropy_bits:.3f} bits | "
+            f"nodes={stats.nodes_created} (active={stats.active_rule_nodes}, "
+            f"dedup={stats.dag_dedup_hits}, pruned={stats.pruned_total})",
+            step_line,
+            "Top MDL-justified rules:",
+            *rule_lines,
+        ])
+        return AgentResult(role=self.role, content=content)
+
+
+class EntropyCritic:
+    """Audits an entropy-DAG proposal for sparsity, surprisal, and MDL backing."""
+
+    role = "critic"
+
+    def run(self, task: AgentTask) -> AgentResult:
+        if not task.prior_results:
+            return AgentResult(role=self.role, content="Review: planner draft is missing; cannot audit metrics.")
+        draft = task.prior_results[0].content
+        findings: list[str] = []
+
+        if "using ROOT prior" in draft or "First step rule: d=0" in draft:
+            findings.append(
+                "backoff-to-ROOT warning: sparse evidence left no active deeper MDL rule; treat predictions as low-confidence priors"
+            )
+        surprisal_match = re.search(r"mean_surprisal=([0-9.]+)", draft)
+        if surprisal_match and float(surprisal_match.group(1)) > 2.0:
+            findings.append(
+                f"high entropy / uncertainty gap: mean surprisal ({surprisal_match.group(1)} bits/tok) exceeds 2.0 bits/tok"
+            )
+        if "be concise" in task.purpose.constraints:
+            findings.append("constraint check: keep final synthesis concise while preserving exact entropy diagnostics")
+        if "active=0," in draft:
+            findings.append("MDL caveat: zero deeper branches beat rule storage cost on this input")
+
+        if not findings:
+            return AgentResult(
+                role=self.role,
+                content="Review: MDL-justified rules are active, surprisal is bounded, and bit accounting is complete.",
+            )
+        return AgentResult(role=self.role, content="Review: " + "; ".join(findings) + ".")
+
+
+class EntropySynthesizer:
+    """Synthesizes final traceable output anchored to both purpose and entropy audit."""
+
+    role = "synthesizer"
+
+    def run(self, task: AgentTask) -> AgentResult:
+        if len(task.prior_results) != 2:
+            return AgentResult(role=self.role, content="Cannot synthesize without both draft and entropy critique.")
+        draft, review = task.prior_results
+        concise = "be concise" in task.purpose.constraints
+        lines = draft.content.splitlines()
+        if concise:
+            summary_lines = lines[:3]
+        else:
+            summary_lines = lines
+        summary_lines.append(review.content)
+        summary_lines.append("Audit boundary: statistical predictability from symbolic counts is not factual truth.")
+        return AgentResult(role=self.role, content="\n".join(summary_lines))
+
+
+def simulated_manager(
+    *,
+    policy: SafetyPolicy | None = None,
+    max_calls: int = 3,
+    timeout_seconds: float | None = None,
+) -> AgentManager:
+    """Construct the built-in deterministic planner/critic/synthesizer workflow."""
     return AgentManager(
         SimulatedPlanner(),
         SimulatedCritic(),
         SimulatedSynthesizer(),
         policy=policy,
         max_calls=max_calls,
+        timeout_seconds=timeout_seconds,
+        task_type="planning",
     )
+
+
+def entropy_manager(
+    *,
+    engine_config: EngineConfig | None = None,
+    sampling_config: SamplingConfig | None = None,
+    tokenizer_mode: str = "word",
+    train_text: str | None = None,
+    policy: SafetyPolicy | None = None,
+    max_calls: int = 3,
+    timeout_seconds: float | None = None,
+) -> tuple[AgentManager, EntropyPlanner]:
+    """Construct a bounded 3-role workflow grounded in FactorialLogicEngine."""
+    active_policy = policy or SafetyPolicy()
+    planner = EntropyPlanner(
+        engine_config=engine_config,
+        sampling_config=sampling_config,
+        tokenizer_mode=tokenizer_mode,
+        train_text=train_text,
+        policy=active_policy,
+    )
+    manager = AgentManager(
+        planner,
+        EntropyCritic(),
+        EntropySynthesizer(),
+        policy=active_policy,
+        max_calls=max_calls,
+        timeout_seconds=timeout_seconds,
+        task_type="sequence",
+    )
+    return manager, planner

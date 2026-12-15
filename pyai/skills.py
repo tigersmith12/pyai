@@ -159,8 +159,9 @@ def execute(action: Action) -> tuple[str, list[str]]:
         ]
         return "A simple plan:\n" + "\n".join(f"{i}. {step}" for i, step in enumerate(steps, 1)), ["plan contains an explicit goal", "steps are ordered and actionable"]
     return (
-        "I use explicit rules rather than a language model. I can calculate basic arithmetic, "
-        "convert common metric/imperial units, or draft a simple checklist. Rephrase your request "
-        "as one of those tasks and I can try it.",
+        "I use explicit rules and entropy/MDL logic rather than a language model. I can calculate basic arithmetic, "
+        "convert common metric/imperial units, draft a simple checklist, predict/analyze repeating token sequences "
+        "(e.g. 'predict next tokens for ...' or --mode sequence), or run deterministic benchmarks (--mode benchmark). "
+        "Rephrase your request as one of those tasks and I can try it.",
         ["capabilities stated without inventing an answer"],
     )

@@ -1,35 +1,126 @@
-"""Command-line interface for the symbolic assistant."""
+"""Unified command-line interface for PyAI's rules, agents, and entropy DAG."""
 
 from __future__ import annotations
 
 import argparse
 import json
+from pathlib import Path
 
-from .agents import AgentRun, simulated_manager
+from .agents import AgentRun, entropy_manager, simulated_manager
+from .benchmark import format_benchmark_report, run_full_benchmark
 from .core import Assistant
+from .factorial_tree import EngineConfig
 from .models import Response
+from .sampler import SamplingConfig
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="PyAI: deterministic skills with an optional simulated-agent demo")
-    parser.add_argument("request", nargs="*", help="request to process; omit to start interactive mode")
+    parser = argparse.ArgumentParser(
+        description="PyAI: pure-Python symbolic assistant with an entropy-driven factorial logic DAG"
+    )
+    parser.add_argument("request", nargs="*", help="request or prompt to process; omit for interactive mode")
     parser.add_argument("--context", default="", help="optional constraints or context for this request")
-    parser.add_argument("--mode", choices=("logic", "simulated-agents"), default="logic", help="logic-only mode (default) or the no-model planner/critic/synthesizer demo")
-    parser.add_argument("--json", action="store_true", help="include purpose or agent workflow diagnostics")
+    parser.add_argument(
+        "--mode",
+        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark"),
+        default="logic",
+        help="operating mode (default: logic)",
+    )
+    parser.add_argument("--tokenizer", choices=("char", "word", "structural"), default="word", help="tokenizer for sequence/entropy modes")
+    parser.add_argument("--strategy", choices=("greedy", "temperature", "top_k", "nucleus"), default="greedy", help="decoding strategy for sequence/entropy modes")
+    parser.add_argument("--temperature", type=float, default=0.8, help="sampling temperature (> 0)")
+    parser.add_argument("--top-k", type=int, default=5, help="top-k filter width")
+    parser.add_argument("--top-p", type=float, default=0.9, help="nucleus probability mass in (0, 1]")
+    parser.add_argument("--max-depth", type=int, default=4, help="maximum factorial logic DAG depth")
+    parser.add_argument("--beam-width", type=int, default=24, help="frontier beam width per depth")
+    parser.add_argument("--min-gain", type=float, default=0.05, help="minimum entropy drop Delta H at depth > 1")
+    parser.add_argument("--min-support", type=int, default=2, help="minimum observations per candidate rule")
+    parser.add_argument("--smoothing", choices=("witten-bell", "laplace"), default="witten-bell", help="probability smoothing estimator")
+    parser.add_argument("--tokens", type=int, default=12, help="number of tokens to generate")
+    parser.add_argument("--seed", type=int, default=42, help="deterministic RNG seed for sampling")
+    parser.add_argument("--train-file", default="", help="optional UTF-8 file to fit the factorial logic DAG on")
+    parser.add_argument("--no-mdl", action="store_true", help="disable the MDL pruning gate")
+    parser.add_argument("--no-dag", action="store_true", help="disable canonical DAG deduplication")
+    parser.add_argument("--bitmask-dedup", action="store_true", help="collapse empirically bitmask-equivalent predicates and conjunction states")
+    parser.add_argument("--entropy-gate", choices=("branch", "partition", "either"), default="branch", help="entropy-gain gate at depth > 1 (default: branch)")
+    parser.add_argument("--prefer-specialized", action="store_true", help="prevent parent rules from shadowing their own MDL-verified children during inference")
+    parser.add_argument("--json", action="store_true", help="emit structured JSON diagnostics and traces")
     return parser
 
 
-def _respond(assistant: Assistant, mode: str, request: str, context: str) -> Response | AgentRun:
-    if mode == "simulated-agents":
-        return simulated_manager().run(request, context)
-    return assistant.respond(request, context=context)
+def _build_engine_config(args: argparse.Namespace) -> EngineConfig:
+    return EngineConfig(
+        max_depth=args.max_depth,
+        beam_width=args.beam_width,
+        min_entropy_gain=args.min_gain,
+        min_support=args.min_support,
+        use_mdl_gate=not args.no_mdl,
+        use_dag_dedup=not args.no_dag,
+        use_bitmask_dedup=args.bitmask_dedup,
+        entropy_gate_mode=args.entropy_gate,
+        prefer_specialized_match=args.prefer_specialized,
+        smoothing=args.smoothing,
+    )
+
+
+def _build_sampling_config(args: argparse.Namespace) -> SamplingConfig:
+    return SamplingConfig(
+        strategy=args.strategy,
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        max_tokens=args.tokens,
+        seed=args.seed,
+    )
+
+
+def _load_train_text(path_str: str) -> str | None:
+    if not path_str:
+        return None
+    return Path(path_str).read_text(encoding="utf-8")
+
+
+def _respond(
+    assistant: Assistant,
+    args: argparse.Namespace,
+    request: str,
+    train_text: str | None,
+) -> Response | AgentRun:
+    if args.mode == "simulated-agents":
+        return simulated_manager().run(request, args.context)
+    if args.mode == "entropy-agents":
+        manager, _ = entropy_manager(
+            engine_config=_build_engine_config(args),
+            sampling_config=_build_sampling_config(args),
+            tokenizer_mode=args.tokenizer,
+            train_text=train_text,
+            policy=assistant.policy,
+        )
+        return manager.run(request, args.context)
+    if args.mode == "sequence":
+        response, _ = assistant.respond_sequence(
+            request,
+            context=args.context,
+            train_text=train_text,
+            tokenizer_mode=args.tokenizer,
+            engine_config=_build_engine_config(args),
+            sampling_config=_build_sampling_config(args),
+        )
+        return response
+    return assistant.respond(request, context=args.context)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.mode == "benchmark":
+        report = run_full_benchmark()
+        print(json.dumps(report, indent=2, ensure_ascii=False) if args.json else format_benchmark_report(report))
+        return 0
+
+    train_text = _load_train_text(args.train_file)
     assistant = Assistant()
     if args.request:
-        response = _respond(assistant, args.mode, " ".join(args.request), args.context)
+        response = _respond(assistant, args, " ".join(args.request), train_text)
         print(json.dumps(response.to_dict(), indent=2, ensure_ascii=False) if args.json else response.text)
         completed = response.completed if isinstance(response, AgentRun) else True
         return 0 if response.allowed and completed else 2
@@ -45,7 +136,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if not request:
             continue
-        response = _respond(assistant, args.mode, request, args.context)
+        response = _respond(assistant, args, request, train_text)
         if args.json:
             print(json.dumps(response.to_dict(), indent=2, ensure_ascii=False))
         else:
