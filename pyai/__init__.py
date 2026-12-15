@@ -35,6 +35,12 @@ from .english_wordnet import build_english_wordnet_pack
 from .factorial_tree import EngineConfig, FactorialLogicEngine, LogicNode, PredictionResult, TrainingStats
 from .lexicon_builder import build_pos_lexicon_db, build_wordnet_db
 from .models import Action, Evaluation, GateResult, PurposeSeed, Response
+from .pack_bridge import (
+    build_merged_registry,
+    execute_if_pack_read,
+    pack_aware_simulated_manager,
+    plan_pack_read_commands,
+)
 from .packs import (
     PACK_SCHEMA_VERSION,
     DomainPack,
@@ -136,6 +142,7 @@ __all__ = [
     "build_english_taxonomy_pack",
     "build_english_wordnet_pack",
     "build_fts_index",
+    "build_merged_registry",
     "build_pos_lexicon_db",
     "build_sqlite_delete_index",
     "build_wordnet_db",
@@ -148,6 +155,7 @@ __all__ = [
     "discover_team_capabilities",
     "entropy_manager",
     "escape_delimiters",
+    "execute_if_pack_read",
     "fts_available",
     "generate_deletes",
     "has_sqlite_delete_index",
@@ -155,8 +163,10 @@ __all__ = [
     "minimize_context",
     "new_correlation_id",
     "open_readonly_sqlite",
+    "pack_aware_simulated_manager",
     "perceive",
     "phonetic_key",
+    "plan_pack_read_commands",
     "run_combinatorial_stress_test",
     "run_cross_entropy_benchmark",
     "run_full_benchmark",

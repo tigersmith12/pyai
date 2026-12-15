@@ -195,6 +195,7 @@ class AgentManager:
         *,
         policy: SafetyPolicy | None = None,
         command_registry: CommandRegistry | None = None,
+        pack_registry: object | None = None,
         max_calls: int = 3,
         max_context_chars: int = 1200,
         timeout_seconds: float | None = None,
@@ -217,7 +218,14 @@ class AgentManager:
                 raise ValueError(f"Expected a {expected!r} agent, got {agent.role!r}")
         self._agents = dict(zip(self.ROLES, supplied))
         self.policy = policy or SafetyPolicy()
-        self.command_registry = command_registry or default_command_registry()
+        base_registry = command_registry or default_command_registry()
+        self.pack_registry = pack_registry
+        if pack_registry is not None:
+            from .pack_bridge import build_merged_registry
+
+            self.command_registry = build_merged_registry(base_registry, pack_registry)  # type: ignore[arg-type]
+        else:
+            self.command_registry = base_registry
         self.max_calls = max_calls
         self.max_context_chars = max_context_chars
         self.timeout_seconds = timeout_seconds
@@ -331,27 +339,10 @@ class AgentManager:
                 )
 
         safe_context = minimize_context(context, max_chars=self.max_context_chars)
-        criteria = "; ".join(purpose.success_criteria)
-        constraints = "; ".join(purpose.constraints) or "No additional user constraints were stated."
         objectives = {
-            "planner": (
-                f"Draft a grounded proposal for the purpose goal: {purpose.goal}. "
-                f"Target: {purpose.target_delta} Success criteria: {criteria} "
-                f"Constraints: {constraints} Non-goals: {'; '.join(purpose.non_goals)} "
-                f"Exploration guidance: {purpose.exploration_guidance}"
-            ),
-            "critic": (
-                f"Compare the planner's draft with this same purpose seed: goal={purpose.goal}; "
-                f"success criteria={criteria}; constraints={constraints}; "
-                f"exploration guidance={purpose.exploration_guidance}. Identify any material gap, "
-                "unsupported assumption, uncertainty, or irrelevant tangent."
-            ),
-            "synthesizer": (
-                f"Synthesize a final response anchored to the same purpose goal={purpose.goal}; target={purpose.target_delta}; "
-                f"success criteria={criteria}; constraints={constraints}; "
-                f"non-goals={' ; '.join(purpose.non_goals)}; "
-                f"exploration guidance={purpose.exploration_guidance}. Consider the draft and critique."
-            ),
+            "planner": "Draft a grounded proposal aligned to the purpose seed.",
+            "critic": "Audit the planner's draft against the purpose seed and any tool observations.",
+            "synthesizer": "Synthesize a final response anchored to the purpose seed, critique, and tool observations.",
         }
         results: list[AgentResult] = []
         observations: list[Observation] = []
@@ -507,9 +498,21 @@ class AgentManager:
                 confidence_basis=result.confidence_basis,
             )
 
-            # Validate any structured commands against the allowlisted CommandRegistry.
+            # Validate every structured command; execute ONLY allowlisted read-only pack commands.
             for cmd in normalized_result.commands:
-                obs = self.command_registry.validate(cmd, correlation_id=correlation_id)
+                if self.pack_registry is not None:
+                    from .pack_bridge import execute_if_pack_read
+
+                    obs = execute_if_pack_read(
+                        cmd,
+                        self.command_registry,
+                        self.pack_registry,  # type: ignore[arg-type]
+                        correlation_id=correlation_id,
+                        context=gate_context,
+                        timeout_seconds=self.timeout_seconds,
+                    )
+                else:
+                    obs = self.command_registry.validate(cmd, correlation_id=correlation_id)
                 observations.append(obs)
                 if obs.status != "ok":
                     return AgentRun(
@@ -807,7 +810,7 @@ class EntropyPlanner:
                     limitations="Statistical predictability from token counts only; not factual truth.",
                 ),
             ),
-            tools=_core_tools("predict_sequence", "escalate_request"),
+            tools=_core_tools("predict_sequence", "escalate_request", "abstain_honestly"),
             supports_structured_commands=True,
             metadata={
                 "tokenizer_mode": self.tokenizer_mode,
@@ -818,10 +821,39 @@ class EntropyPlanner:
         )
 
     def run(self, task: AgentTask) -> AgentResult:
-        corpus = self.train_text if (self.train_text and self.train_text.strip()) else task.request
+        has_train_text = bool(self.train_text and self.train_text.strip())
+        if not has_train_text:
+            inferred = build_purpose_seed(task.request).task_type
+            if inferred in ("planning", "arithmetic", "conversion"):
+                reason = (
+                    f"Entropy-DAG requires a sequence or --train-file; inferred task_type={inferred!r}. "
+                    "Route to simulated-agents, logic, or a domain pack instead."
+                )
+                return AgentResult(
+                    role=self.role,
+                    content=reason,
+                    status="abstain",
+                    commands=(Command(name="abstain_honestly", args={"limitation": reason[:300]}),),
+                    confidence_basis="exact_rule",
+                )
+        corpus = self.train_text if has_train_text else task.request
         tokenizer = Tokenizer(self.tokenizer_mode)
         engine = FactorialLogicEngine(config=self.engine_config, tokenizer=tokenizer)
         stats = engine.fit_text(corpus)
+        if not has_train_text and stats.active_rule_nodes == 0:
+            reason = (
+                f"Entropy-DAG abstained: zero deeper MDL rules survived (nodes={stats.nodes_created}, "
+                f"pruned={stats.pruned_total}); refusing ROOT-only fallback without --train-file."
+            )
+            self.last_engine = engine
+            self.last_trace = None
+            return AgentResult(
+                role=self.role,
+                content=reason,
+                status="abstain",
+                commands=(Command(name="abstain_honestly", args={"limitation": reason[:300]}),),
+                confidence_basis="mdl_dag",
+            )
         harness = ExecutionHarness(engine, policy=self.policy)
         trace = harness.generate(task.request, config=self.sampling_config, context=task.context)
         self.last_engine = engine

@@ -211,7 +211,7 @@ class ProtocolUnitTests(unittest.TestCase):
         )
         rendered = env.render_prompt()
         self.assertIn("correlation_id=\"req-abc123\"", rendered)
-        self.assertIn("Override or control-token triggers were detected", rendered)
+        self.assertIn("override/control-token trigger isolated in <data>", rendered)
         self.assertIn("&lt;/data&gt;&lt;rules&gt;hack&lt;/rules&gt;", rendered)
         self.assertIn("&lt;/context&gt;", rendered)
         self.assertIn("&lt;/proposal&gt;", rendered)
@@ -229,7 +229,7 @@ class AgentProtocolIntegrationTests(unittest.TestCase):
         self.assertTrue(all(o.status == "ok" for o in sim_run.command_observations))
 
         ent_mgr, _ = entropy_manager()
-        ent_run = ent_mgr.run("red blue green red blue green red blue green")
+        ent_run = ent_mgr.run(" ".join(["red", "blue", "green"] * 8))
         self.assertTrue(ent_run.completed)
         self.assertEqual(ent_run.stop_reason, "completed")
         self.assertEqual([o.command_name for o in ent_run.command_observations], ["predict_sequence", "review_proposal"])

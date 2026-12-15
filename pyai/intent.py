@@ -81,10 +81,6 @@ def build_purpose_seed(
         raise ValueError(f"Unknown task type for purpose seed: {task_type}")
 
     goal, target_delta, success_criteria = _TASK_DETAILS[task_type]
-    if task_type == "planning":
-        goal = f"Create a useful plan for the user's stated goal: {request.strip()}"
-    elif task_type == "sequence":
-        goal = f"Predict and audit sequence transitions for: {request.strip()}"
 
     constraints: list[str] = []
     combined = f"{request} {context}".lower()

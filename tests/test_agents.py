@@ -81,7 +81,9 @@ class AgentManagerTests(unittest.TestCase):
         tasks = [planner.tasks[0], critic.tasks[0], synthesizer.tasks[0]]
         self.assertTrue(all(task.purpose is result.purpose for task in tasks))
         self.assertEqual(result.purpose.task_type, "planning")
-        self.assertIn("organize my desk", result.purpose.goal)
+        # Raw user prose must stay isolated inside <data>, never interpolated into purpose.goal.
+        self.assertNotIn("organize my desk", result.purpose.goal)
+        self.assertIn("ordered plan", result.purpose.goal)
         self.assertIn("be concise", result.purpose.constraints)
         self.assertTrue(result.purpose.success_criteria)
         self.assertIn("Explore a relevant alternative", result.purpose.exploration_guidance)
@@ -234,6 +236,34 @@ class AgentManagerTests(unittest.TestCase):
         self.assertEqual(planner.last_trace.steps[0].chosen_token, "C")
         self.assertIn("Entropy-DAG draft continuation", run.text)
         self.assertIn("Audit boundary:", run.text)
+
+    def test_entropy_planner_abstains_on_non_sequence_or_root_only_without_train_text(self):
+        manager, planner = entropy_manager()
+        plan_run = manager.run("Organize a short checklist to test spelling suggestions for teh")
+        self.assertTrue(plan_run.allowed)
+        self.assertFalse(plan_run.completed)
+        self.assertEqual(plan_run.stop_reason, "abstained")
+        self.assertEqual(plan_run.command_observations[0].command_name, "abstain_honestly")
+        self.assertIsNone(planner.last_trace)
+
+        # Even non-planning text with zero surviving MDL rules abstains rather than looping commas.
+        noise_mgr, _ = entropy_manager()
+        noise_run = noise_mgr.run("alpha beta gamma delta epsilon zeta")
+        self.assertFalse(noise_run.completed)
+        self.assertEqual(noise_run.stop_reason, "abstained")
+        self.assertIn("zero deeper MDL rules", noise_run.text)
+
+    def test_envelope_keeps_raw_request_strictly_inside_data_section(self):
+        planner = CountingAgent("planner", "draft")
+        critic = CountingAgent("critic", "review")
+        synth = CountingAgent("synthesizer", "final")
+        raw = "make a plan for UNIQUE_USER_MARKER_99"
+        run = AgentManager(planner, critic, synth).run(raw)
+        self.assertTrue(run.completed)
+        rendered = planner.tasks[0].envelope.render_prompt()
+        self.assertEqual(rendered.count("UNIQUE_USER_MARKER_99"), 1)
+        data_part = rendered.split('<data trust="user_data">', 1)[1].split("</data>", 1)[0]
+        self.assertIn("UNIQUE_USER_MARKER_99", data_part)
 
 
 

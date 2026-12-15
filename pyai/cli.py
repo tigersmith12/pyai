@@ -14,6 +14,7 @@ from .english_taxonomy import default_pack_registry
 from .factorial_tree import EngineConfig
 from .intent import build_purpose_seed
 from .models import Response
+from .pack_bridge import pack_aware_simulated_manager
 from .packs import load_json_pack
 from .protocol import AgentEnvelope, Command, default_command_registry, new_correlation_id, perceive
 from .sampler import SamplingConfig
@@ -55,6 +56,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pack-file", action="append", default=[], help="load an extra pure-data JSON domain pack in --mode packs (repeatable)")
     parser.add_argument("--pack-command", default="", help="invoke one read/propose command through the gated PackRegistry in --mode packs")
     parser.add_argument("--pack-args", default="{}", help="JSON object of arguments for --pack-command")
+    parser.add_argument("--no-packs", action="store_true", help="run simulated-agents in core-only mode without read-only domain packs")
     parser.add_argument("--json", action="store_true", help="emit structured JSON diagnostics and traces")
     return parser
 
@@ -101,7 +103,7 @@ def _inspect_perception(request: str, context: str, *, as_json: bool) -> str:
     envelope = AgentEnvelope(
         correlation_id=correlation_id,
         role="planner",
-        objective=f"Draft a grounded proposal for the purpose goal: {purpose.goal}",
+        objective="Draft a grounded proposal aligned to the purpose seed.",
         purpose_goal=purpose.goal,
         success_criteria=purpose.success_criteria,
         constraints=purpose.constraints,
@@ -217,7 +219,14 @@ def _respond(
     req_skills = tuple(args.require_skill)
     req_tools = tuple(args.require_tool)
     if args.mode == "simulated-agents":
-        return simulated_manager(
+        if args.no_packs:
+            return simulated_manager(
+                block_on_injection=args.block_injection,
+                required_skills=req_skills,
+                required_tools=req_tools,
+            ).run(request, args.context)
+        return pack_aware_simulated_manager(
+            default_pack_registry(),
             block_on_injection=args.block_injection,
             required_skills=req_skills,
             required_tools=req_tools,

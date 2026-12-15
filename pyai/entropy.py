@@ -56,6 +56,10 @@ def elias_gamma_bits(positive_int: int) -> float:
 
 def shannon_entropy(counts: Mapping[str, int]) -> float:
     """Compute exact empirical Shannon entropy H(X) in bits from symbol counts."""
+    if not isinstance(counts, Mapping):
+        raise TypeError(
+            f"shannon_entropy expects a mapping of symbol -> count, got {type(counts).__name__}"
+        )
     total = 0
     for count in counts.values():
         if count < 0:
