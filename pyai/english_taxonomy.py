@@ -399,6 +399,11 @@ def build_english_taxonomy_pack(*, data_path: str | Path | None = None) -> Domai
 
 def default_pack_registry(*, base_registry: CommandRegistry | None = None) -> PackRegistry:
     """Return PyAI's default ``PackRegistry`` loaded with built-in verified packs."""
+    from .english_lexicon import build_english_lexicon_pack
+    from .english_wordnet import build_english_wordnet_pack
+
     registry = PackRegistry(base_registry=base_registry or default_command_registry())
     registry.register(build_english_taxonomy_pack(), verify=True)
+    registry.register(build_english_lexicon_pack(), verify=True)
+    registry.register(build_english_wordnet_pack(), verify=True)
     return registry

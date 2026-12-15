@@ -1,0 +1,186 @@
+{
+  "pack_id": "english_wordnet",
+  "version": "1.0",
+  "domain": "english_language",
+  "schema_version": "1.0",
+  "description": "Compact WordNet-style semantic graph (synsets, glosses, hypernyms, hyponyms, antonyms, meronyms, holonyms); seamlessly upgrades to full local_packs/english_wordnet.db when compiled.",
+  "requires_network": false,
+  "limitations": "Committed starter holds ~55 foundational synsets across everyday, language, logic, math, science, coding, and music concepts. Compile full Open English WordNet / Princeton WordNet into local_packs/english_wordnet.db via pyai.lexicon_builder for ~117k+ synsets.",
+  "skills": [
+    {
+      "name": "wordnet_synset_lookup",
+      "description": "Look up WordNet-style synsets, glosses, examples, and POS tags from starter data or local SQLite DB.",
+      "origin": "domain_pack",
+      "domains": ["english", "semantics", "linguistics"],
+      "confidence_basis": "exact_rule",
+      "deterministic": true,
+      "requires_network": false
+    },
+    {
+      "name": "wordnet_relation_graph",
+      "description": "Traverse hypernym, hyponym, antonym, meronym, holonym, and lowest-common-hypernym paths.",
+      "origin": "domain_pack",
+      "domains": ["english", "semantics", "reasoning"],
+      "confidence_basis": "exact_rule",
+      "deterministic": true,
+      "requires_network": false
+    }
+  ],
+  "commands": [
+    {
+      "name": "lookup_synset",
+      "purpose": "Look up synsets by synset ID (e.g. 'n:dog.01' or 'n:02084071') or lemma word.",
+      "when_to_use": "When you need definitions, glosses, examples, or candidate senses for a concept.",
+      "when_not_to_use": "When conjugating verbs or checking spelling inflections.",
+      "side_effect": "read",
+      "idempotent": true,
+      "requires_approval": false,
+      "args": [
+        {"name": "query", "arg_type": "str", "required": true, "description": "Synset ID or lemma word.", "max_length": 80}
+      ]
+    },
+    {
+      "name": "find_word_relations",
+      "purpose": "Return semantic relations (hypernym, hyponym, antonym, meronym, holonym, domain) for a word.",
+      "when_to_use": "When finding broader/narrower terms, opposites, or part-whole links.",
+      "when_not_to_use": "When asking for full encyclopedic articles.",
+      "side_effect": "read",
+      "idempotent": true,
+      "requires_approval": false,
+      "args": [
+        {"name": "word", "arg_type": "str", "required": true, "description": "Word or synset ID.", "max_length": 80},
+        {"name": "relation", "arg_type": "str", "required": false, "description": "Optional relation filter.", "enum": ["all", "hypernym", "hyponym", "antonym", "meronym", "holonym", "similar", "domain_topic"]}
+      ]
+    },
+    {
+      "name": "compare_concepts",
+      "purpose": "Find the lowest common hypernym and shortest path distance between two concepts.",
+      "when_to_use": "When checking symbolic taxonomic similarity between two nouns or ideas.",
+      "when_not_to_use": "When computing neural embeddings or cosine similarity.",
+      "side_effect": "read",
+      "idempotent": true,
+      "requires_approval": false,
+      "args": [
+        {"name": "concept_a", "arg_type": "str", "required": true, "description": "First word or synset ID.", "max_length": 80},
+        {"name": "concept_b", "arg_type": "str", "required": true, "description": "Second word or synset ID.", "max_length": 80}
+      ]
+    },
+    {
+      "name": "search_wordnet",
+      "purpose": "Search synsets, lemmas, glosses, and examples via FTS5 BM25 prefix ranking.",
+      "when_to_use": "When discovering synsets by keyword inside definitions or examples.",
+      "when_not_to_use": "When you already know an exact synset ID.",
+      "side_effect": "read",
+      "idempotent": true,
+      "requires_approval": false,
+      "args": [
+        {"name": "query", "arg_type": "str", "required": true, "description": "Search keywords.", "max_length": 120},
+        {"name": "limit", "arg_type": "int", "required": false, "description": "Max matches.", "min_value": 1, "max_value": 25}
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "name": "lookup_dog_synset",
+      "command": "lookup_synset",
+      "args": {"query": "dog"},
+      "expect_status": "ok",
+      "data_equals": {"found": true}
+    },
+    {
+      "name": "dog_hypernym_relation",
+      "command": "find_word_relations",
+      "args": {"word": "dog", "relation": "hypernym"},
+      "expect_status": "ok",
+      "data_equals": {"found": true}
+    },
+    {
+      "name": "compare_dog_cat",
+      "command": "compare_concepts",
+      "args": {"concept_a": "dog", "concept_b": "cat"},
+      "expect_status": "ok",
+      "data_equals": {"connected": true}
+    },
+    {
+      "name": "search_wordnet_entropy",
+      "command": "search_wordnet",
+      "args": {"query": "uncertainty", "limit": 5},
+      "expect_status": "ok",
+      "summary_contains": ["Found"]
+    },
+    {
+      "name": "unknown_synset_honest",
+      "command": "lookup_synset",
+      "args": {"query": "qxzpt"},
+      "expect_status": "ok",
+      "data_equals": {"found": false}
+    }
+  ],
+  "data": {
+    "synsets": [
+      {"id": "n:entity.01", "pos": "n", "lemmas": ["entity", "thing"], "gloss": "Anything that exists or can be identified independently.", "examples": ["An abstract rule and a stone are both entities."], "relations": {}},
+      {"id": "n:physical_object.01", "pos": "n", "lemmas": ["physical object", "object"], "gloss": "A tangible entity with location and mass.", "examples": ["Place the object on the shelf."], "relations": {"hypernym": ["n:entity.01"]}},
+      {"id": "n:living_thing.01", "pos": "n", "lemmas": ["living thing", "organism"], "gloss": "A living entity capable of growth and response.", "examples": ["Plants and animals are living things."], "relations": {"hypernym": ["n:physical_object.01"]}},
+      {"id": "n:animal.01", "pos": "n", "lemmas": ["animal", "fauna"], "gloss": "A multicellular organism capable of locomotion and sensation.", "examples": ["Every mammal is an animal."], "relations": {"hypernym": ["n:living_thing.01"]}},
+      {"id": "n:mammal.01", "pos": "n", "lemmas": ["mammal"], "gloss": "A warm-blooded vertebrate animal that nourishes its young with milk.", "examples": ["Dogs and cats are mammals."], "relations": {"hypernym": ["n:animal.01"]}},
+      {"id": "n:dog.01", "pos": "n", "lemmas": ["dog", "hound", "canine"], "gloss": "A domesticated carnivorous mammal kept as a companion or working animal.", "examples": ["The dog waited by the door."], "relations": {"hypernym": ["n:mammal.01"]}},
+      {"id": "n:cat.01", "pos": "n", "lemmas": ["cat", "feline"], "gloss": "A small domesticated carnivorous mammal with retractable claws.", "examples": ["The cat slept in the sun."], "relations": {"hypernym": ["n:mammal.01"]}},
+      {"id": "n:bird.01", "pos": "n", "lemmas": ["bird", "avian"], "gloss": "A warm-blooded feathered vertebrate typically capable of flight.", "examples": ["A bird perched on the branch."], "relations": {"hypernym": ["n:animal.01"]}},
+      {"id": "n:plant.01", "pos": "n", "lemmas": ["plant", "flora"], "gloss": "A living organism that typically produces energy through photosynthesis.", "examples": ["Water the plant once a week."], "relations": {"hypernym": ["n:living_thing.01"]}},
+      {"id": "n:tree.01", "pos": "n", "lemmas": ["tree"], "gloss": "A tall perennial woody plant with a trunk and branches.", "examples": ["The old tree shaded the yard."], "relations": {"hypernym": ["n:plant.01"], "meronym": ["n:leaf.01"]}},
+      {"id": "n:oak.01", "pos": "n", "lemmas": ["oak"], "gloss": "A hardwood tree bearing acorns.", "examples": ["An oak stood beside the road."], "relations": {"hypernym": ["n:tree.01"]}},
+      {"id": "n:leaf.01", "pos": "n", "lemmas": ["leaf", "foliage"], "gloss": "A flat green organ attached to a plant stem for photosynthesis.", "examples": ["Autumn leaves covered the lawn."], "relations": {"hypernym": ["n:physical_object.01"], "holonym": ["n:tree.01"]}},
+
+      {"id": "n:artifact.01", "pos": "n", "lemmas": ["artifact", "artefact"], "gloss": "An object crafted or modified by human design.", "examples": ["A bicycle and a book are artifacts."], "relations": {"hypernym": ["n:physical_object.01"]}},
+      {"id": "n:vehicle.01", "pos": "n", "lemmas": ["vehicle"], "gloss": "A conveyance used for transporting people or goods.", "examples": ["Check the vehicle before the trip."], "relations": {"hypernym": ["n:artifact.01"]}},
+      {"id": "n:bicycle.01", "pos": "n", "lemmas": ["bicycle", "bike"], "gloss": "A pedal-driven two-wheeled vehicle.", "examples": ["She rode her bicycle to work."], "relations": {"hypernym": ["n:vehicle.01"], "meronym": ["n:wheel.01"]}},
+      {"id": "n:wheel.01", "pos": "n", "lemmas": ["wheel"], "gloss": "A circular component rotating on an axle to enable motion.", "examples": ["Inflate the front wheel."], "relations": {"hypernym": ["n:artifact.01"], "holonym": ["n:bicycle.01"]}},
+      {"id": "n:tool.01", "pos": "n", "lemmas": ["tool", "instrument"], "gloss": "An artifact or device used to carry out a specific task.", "examples": ["Pick the simplest tool that solves the job."], "relations": {"hypernym": ["n:artifact.01"]}},
+      {"id": "n:book.01", "pos": "n", "lemmas": ["book", "volume"], "gloss": "A bound or digital collection of written pages.", "examples": ["He cited a reference book."], "relations": {"hypernym": ["n:artifact.01"], "meronym": ["n:chapter.01"]}},
+      {"id": "n:chapter.01", "pos": "n", "lemmas": ["chapter"], "gloss": "A main numbered division of a book or report.", "examples": ["Read chapter two for the proofs."], "relations": {"hypernym": ["n:artifact.01"], "holonym": ["n:book.01"]}},
+
+      {"id": "n:abstraction.01", "pos": "n", "lemmas": ["abstraction", "concept", "idea"], "gloss": "A general mental or symbolic representation rather than a physical thing.", "examples": ["Symmetry is a useful abstraction."], "relations": {"hypernym": ["n:entity.01"]}},
+      {"id": "n:information.01", "pos": "n", "lemmas": ["information", "info"], "gloss": "Data structured or interpreted to reduce uncertainty.", "examples": ["Good evidence adds information."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:entropy.01", "pos": "n", "lemmas": ["entropy", "shannon entropy"], "gloss": "Expected uncertainty or average surprisal of a discrete probability distribution in bits.", "examples": ["A fair coin has an entropy of 1 bit."], "relations": {"hypernym": ["n:information.01"], "domain_topic": ["n:mathematics.01"]}},
+      {"id": "n:evidence.01", "pos": "n", "lemmas": ["evidence", "proof"], "gloss": "Observed facts or measurements supporting or refuting a claim.", "examples": ["Keep claims grounded in evidence."], "relations": {"hypernym": ["n:information.01"]}},
+      {"id": "n:rule.01", "pos": "n", "lemmas": ["rule", "principle", "law"], "gloss": "An explicit statement prescribing or constraining behavior or inference.", "examples": ["Every decision traces to a rule."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:logic.01", "pos": "n", "lemmas": ["logic", "reasoning"], "gloss": "Formal principles governing valid symbolic inference.", "examples": ["Apply predicate logic to simplify rules."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:plan.01", "pos": "n", "lemmas": ["plan", "outline", "blueprint"], "gloss": "An ordered sequence of intended actions toward a goal.", "examples": ["Draft a clear plan before editing."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:goal.01", "pos": "n", "lemmas": ["goal", "objective", "target"], "gloss": "A desired outcome that directs planning and evaluation.", "examples": ["State the goal before picking tools."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:task.01", "pos": "n", "lemmas": ["task", "job"], "gloss": "A bounded piece of work to be completed.", "examples": ["Break the project into small tasks."], "relations": {"hypernym": ["n:abstraction.01"]}},
+
+      {"id": "n:communication.01", "pos": "n", "lemmas": ["communication", "message"], "gloss": "The exchange of information, intent, or meaning between agents.", "examples": ["Clear communication prevents rework."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:language.01", "pos": "n", "lemmas": ["language", "tongue"], "gloss": "A structured system of symbols and rules for expressing meaning.", "examples": ["English is a widely used language."], "relations": {"hypernym": ["n:communication.01"]}},
+      {"id": "n:word.01", "pos": "n", "lemmas": ["word", "term", "lexeme"], "gloss": "A minimal freestanding unit of meaning or syntax in a language.", "examples": ["Choose precise words."], "relations": {"hypernym": ["n:language.01"], "holonym": ["n:sentence.01"]}},
+      {"id": "n:sentence.01", "pos": "n", "lemmas": ["sentence", "utterance"], "gloss": "A grammatical string of words expressing a statement, question, or command.", "examples": ["Keep sentences concise."], "relations": {"hypernym": ["n:language.01"], "meronym": ["n:word.01"]}},
+      {"id": "n:question.01", "pos": "n", "lemmas": ["question", "query", "inquiry"], "gloss": "An utterance or request asking for information or verification.", "examples": ["Answer the question honestly."], "relations": {"hypernym": ["n:sentence.01"], "antonym": ["n:answer.01"]}},
+      {"id": "n:answer.01", "pos": "n", "lemmas": ["answer", "reply", "response"], "gloss": "A statement addressing a question or prompt.", "examples": ["Verify every claim in the answer."], "relations": {"hypernym": ["n:sentence.01"], "antonym": ["n:question.01"]}},
+      {"id": "n:writing.01", "pos": "n", "lemmas": ["writing", "composition", "prose"], "gloss": "The craft of expressing ideas clearly in written text.", "examples": ["Good writing cuts filler."], "relations": {"hypernym": ["n:communication.01"]}},
+      {"id": "n:song.01", "pos": "n", "lemmas": ["song", "track", "composition"], "gloss": "A musical work combining melody, rhythm, and often lyrics.", "examples": ["The song follows a verse-chorus structure."], "relations": {"hypernym": ["n:communication.01"], "meronym": ["n:melody.01", "n:lyric.01"]}},
+      {"id": "n:melody.01", "pos": "n", "lemmas": ["melody", "tune"], "gloss": "A structured sequence of musical pitches perceived as a unit.", "examples": ["Hum the main melody."], "relations": {"hypernym": ["n:abstraction.01"], "holonym": ["n:song.01"]}},
+      {"id": "n:lyric.01", "pos": "n", "lemmas": ["lyric", "lyrics", "verse"], "gloss": "The spoken or sung words of a song.", "examples": ["Tighten the rhyme in the lyric."], "relations": {"hypernym": ["n:writing.01"], "holonym": ["n:song.01"]}},
+
+      {"id": "n:discipline.01", "pos": "n", "lemmas": ["discipline", "field", "domain"], "gloss": "A recognized branch of knowledge, practice, or inquiry.", "examples": ["Keep domain packs modular."], "relations": {"hypernym": ["n:abstraction.01"]}},
+      {"id": "n:mathematics.01", "pos": "n", "lemmas": ["mathematics", "math"], "gloss": "The formal study of quantity, structure, space, and change.", "examples": ["Exact arithmetic belongs in mathematics."], "relations": {"hypernym": ["n:discipline.01"]}},
+      {"id": "n:science.01", "pos": "n", "lemmas": ["science"], "gloss": "Systematic investigation of the natural world using testable predictions.", "examples": ["Science depends on reproducible evidence."], "relations": {"hypernym": ["n:discipline.01"]}},
+      {"id": "n:programming.01", "pos": "n", "lemmas": ["programming", "coding", "software engineering"], "gloss": "Designing, writing, and verifying executable computer instructions.", "examples": ["Keep functions small during coding."], "relations": {"hypernym": ["n:discipline.01"]}},
+      {"id": "n:algorithm.01", "pos": "n", "lemmas": ["algorithm", "procedure"], "gloss": "A finite, step-by-step specification for solving a class of problems.", "examples": ["Greedy pruning is an algorithm."], "relations": {"hypernym": ["n:rule.01"], "domain_topic": ["n:programming.01"]}},
+      {"id": "n:grammar.01", "pos": "n", "lemmas": ["grammar", "syntax"], "gloss": "The formal rules governing how words combine into phrases and sentences.", "examples": ["Check agreement using grammar rules."], "relations": {"hypernym": ["n:rule.01"], "domain_topic": ["n:language.01"]}},
+
+      {"id": "v:create.01", "pos": "v", "lemmas": ["create", "build", "construct", "make"], "gloss": "Bring something new into existence or assemble it from parts.", "examples": ["Create a minimal pack first."], "relations": {"antonym": ["v:destroy.01"]}},
+      {"id": "v:destroy.01", "pos": "v", "lemmas": ["destroy", "demolish", "break"], "gloss": "Render unusable or pull apart completely.", "examples": ["Do not destroy existing tests."], "relations": {"antonym": ["v:create.01"]}},
+      {"id": "v:verify.01", "pos": "v", "lemmas": ["verify", "check", "validate", "confirm"], "gloss": "Confirm that a statement, schema, or result meets explicit criteria.", "examples": ["Verify every pack on load."], "relations": {}},
+      {"id": "v:explain.01", "pos": "v", "lemmas": ["explain", "clarify", "describe"], "gloss": "Make a concept or process clear by stating causes, rules, or steps.", "examples": ["Explain the failure mode plainly."], "relations": {}},
+      {"id": "v:speak.01", "pos": "v", "lemmas": ["speak", "talk", "converse"], "gloss": "Express thoughts verbally or communicate in language.", "examples": ["Speak concisely and honestly."], "relations": {}},
+      {"id": "v:search.01", "pos": "v", "lemmas": ["search", "lookup", "seek", "find"], "gloss": "Look systematically through data to locate matching items.", "examples": ["Search the FTS5 index locally."], "relations": {}},
+
+      {"id": "a:fast.01", "pos": "a", "lemmas": ["fast", "quick", "rapid"], "gloss": "Operating or moving at high speed with low latency.", "examples": ["Local SQLite lookups are fast."], "relations": {"antonym": ["a:slow.01"], "similar": ["a:lightweight.01"]}},
+      {"id": "a:slow.01", "pos": "a", "lemmas": ["slow", "sluggish"], "gloss": "Taking a long time or operating at low speed.", "examples": ["Unthrottled remote calls feel slow."], "relations": {"antonym": ["a:fast.01"]}},
+      {"id": "a:simple.01", "pos": "a", "lemmas": ["simple", "plain", "easy"], "gloss": "Having few parts or easy to inspect and understand.", "examples": ["Prefer simple deterministic rules."], "relations": {"antonym": ["a:complex.01"]}},
+      {"id": "a:complex.01", "pos": "a", "lemmas": ["complex", "complicated", "intricate"], "gloss": "Composed of many interconnected parts or interactions.", "examples": ["Complex systems need bounded checks."], "relations": {"antonym": ["a:simple.01"]}},
+      {"id": "a:lightweight.01", "pos": "a", "lemmas": ["lightweight", "compact", "lean"], "gloss": "Small in footprint, memory use, or resource demand.", "examples": ["A pure-stdlib engine stays lightweight."], "relations": {"similar": ["a:fast.01"]}},
+      {"id": "a:true.01", "pos": "a", "lemmas": ["true", "accurate", "correct"], "gloss": "Consistent with fact, measurement, or formal proof.", "examples": ["Report only true verified metrics."], "relations": {"antonym": ["a:false.01"]}},
+      {"id": "a:false.01", "pos": "a", "lemmas": ["false", "incorrect", "wrong"], "gloss": "Inconsistent with fact or formal proof.", "examples": ["Reject false assertions cleanly."], "relations": {"antonym": ["a:true.01"]}}
+    ]
+  }
+}

@@ -1,0 +1,84 @@
+{
+  "pack_id": "custom_domain_template",
+  "version": "1.0",
+  "domain": "example_domain",
+  "schema_version": "1.0",
+  "description": "Runnable pure-data template for creating a single-domain PyAI knowledge pack with zero code execution.",
+  "requires_network": false,
+  "limitations": "Starter template containing two example entries; replace entries, commands, and checks with your own verified domain data.",
+  "skills": [
+    {
+      "name": "example_domain_search",
+      "description": "Search curated entries inside this custom single-domain pack.",
+      "origin": "domain_pack",
+      "domains": ["example_domain"],
+      "confidence_basis": "exact_rule",
+      "deterministic": true,
+      "requires_network": false,
+      "limitations": "Covers only the entries included in this pack."
+    }
+  ],
+  "commands": [
+    {
+      "name": "search_example_domain",
+      "purpose": "Search entries in this custom domain pack by keyword.",
+      "when_to_use": "When retrieving definitions, checklists, formulas, or reference notes for this domain.",
+      "when_not_to_use": "When you need live external facts or actions outside this pack.",
+      "side_effect": "read",
+      "idempotent": true,
+      "requires_approval": false,
+      "args": [
+        {
+          "name": "query",
+          "arg_type": "str",
+          "required": true,
+          "description": "Keyword or phrase to search.",
+          "max_length": 120
+        },
+        {
+          "name": "limit",
+          "arg_type": "int",
+          "required": false,
+          "description": "Maximum number of matching entries.",
+          "min_value": 1,
+          "max_value": 25
+        }
+      ]
+    }
+  ],
+  "checks": [
+    {
+      "name": "finds_first_entry",
+      "command": "search_example_domain",
+      "args": {"query": "template", "limit": 5},
+      "expect_status": "ok",
+      "summary_contains": ["Found"],
+      "data_equals": {"count": 1}
+    },
+    {
+      "name": "handles_missing_term",
+      "command": "search_example_domain",
+      "args": {"query": "zzznonexistentterm", "limit": 5},
+      "expect_status": "ok",
+      "data_equals": {"count": 0}
+    }
+  ],
+  "data": {
+    "entries": [
+      {
+        "id": "entry_001",
+        "title": "Template Entry",
+        "category": "basics",
+        "body": "Replace this with a concise, verified fact, formula, grammar pattern, or checklist step.",
+        "tags": ["starter", "template"]
+      },
+      {
+        "id": "entry_002",
+        "title": "Second Reference Item",
+        "category": "reference",
+        "body": "Keep each entry self-contained, short, and grounded in a source you trust.",
+        "tags": ["reference", "example"]
+      }
+    ]
+  }
+}

@@ -147,8 +147,8 @@ class EnglishTaxonomyPackTests(unittest.TestCase):
             code = cli_main(["--mode", "packs", "--json"])
         self.assertEqual(code, 0)
         report = json.loads(buf.getvalue())
-        self.assertEqual(report["pack_count"], 1)
-        self.assertTrue(report["packs"][0]["verification"]["verified"])
+        self.assertEqual(report["pack_count"], 3)
+        self.assertTrue(all(p["verification"]["verified"] for p in report["packs"]))
 
         buf_cmd = io.StringIO()
         with redirect_stdout(buf_cmd):
@@ -199,7 +199,7 @@ class EnglishTaxonomyPackTests(unittest.TestCase):
                 code_ext = cli_main(["--mode", "packs", "--pack-file", str(p), "--json"])
             self.assertEqual(code_ext, 0)
             ext_report = json.loads(buf_ext.getvalue())
-            self.assertEqual(ext_report["pack_count"], 2)
+            self.assertEqual(ext_report["pack_count"], 4)
 
 
 if __name__ == "__main__":

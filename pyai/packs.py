@@ -401,6 +401,15 @@ def fts_available() -> bool:
         return False
 
 
+def open_readonly_sqlite(path: str | Path) -> sqlite3.Connection:
+    """Open an existing local SQLite pack database strictly read-only."""
+    resolved = Path(path).resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"SQLite pack DB not found: {resolved}")
+    uri = f"file:{resolved.as_posix()}?mode=ro"
+    return sqlite3.connect(uri, uri=True)
+
+
 def build_fts_index(
     conn: sqlite3.Connection,
     docs: list[tuple[str, str, str, str]],

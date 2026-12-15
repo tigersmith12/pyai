@@ -29,8 +29,11 @@ from .capabilities import (
     discover_team_capabilities,
 )
 from .core import Assistant
+from .english_lexicon import build_english_lexicon_pack
 from .english_taxonomy import build_english_taxonomy_pack, default_pack_registry
+from .english_wordnet import build_english_wordnet_pack
 from .factorial_tree import EngineConfig, FactorialLogicEngine, LogicNode, PredictionResult, TrainingStats
+from .lexicon_builder import build_pos_lexicon_db, build_wordnet_db
 from .models import Action, Evaluation, GateResult, PurposeSeed, Response
 from .packs import (
     PACK_SCHEMA_VERSION,
@@ -42,6 +45,7 @@ from .packs import (
     build_fts_index,
     fts_available,
     load_json_pack,
+    open_readonly_sqlite,
     search_fts_index,
 )
 from .policy import SafetyPolicy
@@ -114,8 +118,12 @@ __all__ = [
     "ToolListResponse",
     "TrainingStats",
     "audit_agent_capabilities",
+    "build_english_lexicon_pack",
     "build_english_taxonomy_pack",
+    "build_english_wordnet_pack",
     "build_fts_index",
+    "build_pos_lexicon_db",
+    "build_wordnet_db",
     "builtin_assistant_skills",
     "canonicalize_predicates",
     "default_command_registry",
@@ -128,6 +136,7 @@ __all__ = [
     "load_json_pack",
     "minimize_context",
     "new_correlation_id",
+    "open_readonly_sqlite",
     "perceive",
     "run_combinatorial_stress_test",
     "run_cross_entropy_benchmark",
