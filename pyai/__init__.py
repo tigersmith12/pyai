@@ -14,6 +14,20 @@ from .agents import (
     simulated_manager,
 )
 from .benchmark import MarkovBaseline, run_combinatorial_stress_test, run_cross_entropy_benchmark, run_full_benchmark
+from .capabilities import (
+    CAPABILITY_PROTOCOL_VERSION,
+    AgentCapabilityCard,
+    CapabilityAudit,
+    CapabilityAwareAgent,
+    CapabilityRequest,
+    SkillDescriptor,
+    TeamCapabilityReport,
+    ToolListResponse,
+    audit_agent_capabilities,
+    builtin_assistant_skills,
+    discover_agent_capabilities,
+    discover_team_capabilities,
+)
 from .core import Assistant
 from .factorial_tree import EngineConfig, FactorialLogicEngine, LogicNode, PredictionResult, TrainingStats
 from .models import Action, Evaluation, GateResult, PurposeSeed, Response
@@ -44,8 +58,13 @@ __all__ = [
     "AgentResult",
     "AgentRun",
     "AgentTask",
+    "AgentCapabilityCard",
     "ArgSpec",
     "Assistant",
+    "CAPABILITY_PROTOCOL_VERSION",
+    "CapabilityAudit",
+    "CapabilityAwareAgent",
+    "CapabilityRequest",
     "Command",
     "CommandRegistry",
     "CommandSpec",
@@ -70,10 +89,17 @@ __all__ = [
     "SafetyPolicy",
     "SamplingConfig",
     "Signal",
+    "SkillDescriptor",
+    "TeamCapabilityReport",
     "Tokenizer",
+    "ToolListResponse",
     "TrainingStats",
+    "audit_agent_capabilities",
+    "builtin_assistant_skills",
     "canonicalize_predicates",
     "default_command_registry",
+    "discover_agent_capabilities",
+    "discover_team_capabilities",
     "entropy_manager",
     "escape_delimiters",
     "minimize_context",

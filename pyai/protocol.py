@@ -46,6 +46,7 @@ STOP_REASONS: tuple[str, ...] = (
     "timeout",
     "malformed_output",
     "validation_error",
+    "capability_mismatch",
     "escalated",
     "abstained",
 )

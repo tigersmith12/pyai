@@ -8,6 +8,7 @@ from pathlib import Path
 
 from .agents import AgentRun, entropy_manager, minimize_context, simulated_manager
 from .benchmark import format_benchmark_report, run_full_benchmark
+from .capabilities import builtin_assistant_skills
 from .core import Assistant
 from .factorial_tree import EngineConfig
 from .intent import build_purpose_seed
@@ -24,7 +25,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--context", default="", help="optional constraints or context for this request")
     parser.add_argument(
         "--mode",
-        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark", "perceive"),
+        choices=("logic", "simulated-agents", "entropy-agents", "sequence", "benchmark", "perceive", "capabilities"),
         default="logic",
         help="operating mode (default: logic)",
     )
@@ -47,6 +48,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--entropy-gate", choices=("branch", "partition", "either"), default="branch", help="entropy-gain gate at depth > 1 (default: branch)")
     parser.add_argument("--prefer-specialized", action="store_true", help="prevent parent rules from shadowing their own MDL-verified children during inference")
     parser.add_argument("--block-injection", action="store_true", help="halt agent runs if high-severity override or control-token triggers are detected")
+    parser.add_argument("--require-skill", action="append", default=[], help="require a host-verified skill before running agents (repeatable)")
+    parser.add_argument("--require-tool", action="append", default=[], help="require a host-verified tool/command before running agents (repeatable)")
     parser.add_argument("--json", action="store_true", help="emit structured JSON diagnostics and traces")
     return parser
 
@@ -134,14 +137,57 @@ def _inspect_perception(request: str, context: str, *, as_json: bool) -> str:
     ])
 
 
+def _inspect_capabilities(args: argparse.Namespace) -> str:
+    """Query and host-audit skills and tool lists for PyAI's built-in teams."""
+    req_skills = tuple(args.require_skill)
+    req_tools = tuple(args.require_tool)
+    sim_report = simulated_manager(
+        required_skills=req_skills,
+        required_tools=req_tools,
+    ).discover_capabilities()
+    ent_mgr, _ = entropy_manager(
+        engine_config=_build_engine_config(args),
+        sampling_config=_build_sampling_config(args),
+        tokenizer_mode=args.tokenizer,
+        required_skills=req_skills,
+        required_tools=req_tools,
+    )
+    ent_report = ent_mgr.discover_capabilities()
+    builtin_skills = builtin_assistant_skills()
+    if args.json:
+        return json.dumps(
+            {
+                "builtin_assistant_skills": [s.to_dict() for s in builtin_skills],
+                "teams": {
+                    "simulated-agents": sim_report.to_dict(),
+                    "entropy-agents": ent_report.to_dict(),
+                },
+            },
+            indent=2,
+            ensure_ascii=False,
+        )
+    lines = ["=== builtin assistant skills ==="]
+    for skill in builtin_skills:
+        lines.append(f"  - {skill.name} [{skill.origin}, {skill.confidence_basis}, det={skill.deterministic}]: {skill.description}")
+    lines.extend(["", "=== team: simulated-agents ===", sim_report.format_text()])
+    lines.extend(["", "=== team: entropy-agents ===", ent_report.format_text()])
+    return "\n".join(lines)
+
+
 def _respond(
     assistant: Assistant,
     args: argparse.Namespace,
     request: str,
     train_text: str | None,
 ) -> Response | AgentRun:
+    req_skills = tuple(args.require_skill)
+    req_tools = tuple(args.require_tool)
     if args.mode == "simulated-agents":
-        return simulated_manager(block_on_injection=args.block_injection).run(request, args.context)
+        return simulated_manager(
+            block_on_injection=args.block_injection,
+            required_skills=req_skills,
+            required_tools=req_tools,
+        ).run(request, args.context)
     if args.mode == "entropy-agents":
         manager, _ = entropy_manager(
             engine_config=_build_engine_config(args),
@@ -150,6 +196,8 @@ def _respond(
             train_text=train_text,
             policy=assistant.policy,
             block_on_injection=args.block_injection,
+            required_skills=req_skills,
+            required_tools=req_tools,
         )
         return manager.run(request, args.context)
     if args.mode == "sequence":
@@ -170,6 +218,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "benchmark":
         report = run_full_benchmark()
         print(json.dumps(report, indent=2, ensure_ascii=False) if args.json else format_benchmark_report(report))
+        return 0
+    if args.mode == "capabilities":
+        print(_inspect_capabilities(args))
         return 0
 
     train_text = _load_train_text(args.train_file)

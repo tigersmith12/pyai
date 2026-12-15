@@ -13,6 +13,12 @@ import threading
 import time
 from typing import Protocol
 
+from .capabilities import (
+    AgentCapabilityCard,
+    SkillDescriptor,
+    TeamCapabilityReport,
+    discover_team_capabilities,
+)
 from .factorial_tree import EngineConfig, FactorialLogicEngine
 from .intent import build_purpose_seed
 from .models import Action, GateResult, PurposeSeed
@@ -22,6 +28,7 @@ from .protocol import (
     AgentEnvelope,
     Command,
     CommandRegistry,
+    CommandSpec,
     Observation,
     Perception,
     default_command_registry,
@@ -31,6 +38,19 @@ from .protocol import (
 )
 from .sampler import ExecutionHarness, GenerationTrace, SamplingConfig
 from .tokenizer import Tokenizer
+
+_CORE_REGISTRY = default_command_registry()
+
+
+def _core_tools(*names: str) -> tuple[CommandSpec, ...]:
+    """Fetch canonical host CommandSpecs so built-in agents stay schema-synced."""
+    specs: list[CommandSpec] = []
+    for name in names:
+        spec = _CORE_REGISTRY.get(name)
+        if spec is None:
+            raise KeyError(f"Unknown core command spec: {name!r}")
+        specs.append(spec)
+    return tuple(specs)
 
 _REDACT_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)\b(api[_-]?key|secret|password|passwd|(?:auth|access)[_-]?token|token)\s*[:=]\s*['\"]?[^\s'\"]+['\"]?"),
@@ -121,9 +141,13 @@ class AgentRun:
     stop_reason: str = "completed"
     perception: Perception | None = None
     command_observations: tuple[Observation, ...] = ()
+    capabilities: TeamCapabilityReport | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return asdict(self)
+        payload = asdict(self)
+        if self.capabilities is not None:
+            payload["capabilities"] = self.capabilities.to_dict()
+        return payload
 
 
 def _run_with_optional_timeout(
@@ -176,6 +200,12 @@ class AgentManager:
         timeout_seconds: float | None = None,
         task_type: str = "planning",
         block_on_injection: bool = False,
+        required_skills: tuple[str, ...] = (),
+        required_tools: tuple[str, ...] = (),
+        enforce_capabilities: bool = False,
+        allow_write_tools: bool = False,
+        allow_approval_tools: bool = False,
+        allow_network: bool = False,
     ) -> None:
         if not 1 <= max_calls <= len(self.ROLES):
             raise ValueError(f"max_calls must be between 1 and {len(self.ROLES)}")
@@ -193,6 +223,32 @@ class AgentManager:
         self.timeout_seconds = timeout_seconds
         self.task_type = task_type
         self.block_on_injection = block_on_injection
+        self.required_skills = tuple(required_skills)
+        self.required_tools = tuple(required_tools)
+        self.enforce_capabilities = enforce_capabilities or bool(self.required_skills) or bool(self.required_tools)
+        self.allow_write_tools = allow_write_tools
+        self.allow_approval_tools = allow_approval_tools
+        self.allow_network = allow_network
+
+    def discover_capabilities(
+        self,
+        *,
+        correlation_id: str | None = None,
+        required_skills: tuple[str, ...] | None = None,
+        required_tools: tuple[str, ...] | None = None,
+    ) -> TeamCapabilityReport:
+        """Query and host-audit skills and tool lists across all agent roles."""
+        return discover_team_capabilities(
+            self._agents,
+            registry=self.command_registry,
+            correlation_id=correlation_id,
+            required_skills=self.required_skills if required_skills is None else required_skills,
+            required_tools=self.required_tools if required_tools is None else required_tools,
+            timeout_seconds=self.timeout_seconds,
+            allow_write_tools=self.allow_write_tools,
+            allow_approval_tools=self.allow_approval_tools,
+            allow_network=self.allow_network,
+        )
 
     def run(self, request: str, context: str = "") -> AgentRun:
         """Perceive signals, seed intent, gate raw inputs, envelope data, then run bounded roles."""
@@ -246,6 +302,33 @@ class AgentManager:
                 stop_reason="blocked_by_injection",
                 perception=perception,
             )
+
+        capability_report: TeamCapabilityReport | None = None
+        if self.enforce_capabilities:
+            capability_report = self.discover_capabilities(correlation_id=correlation_id)
+            if not capability_report.team_ready:
+                details: list[str] = []
+                if capability_report.missing_skills:
+                    details.append(f"missing skills: {', '.join(capability_report.missing_skills)}")
+                if capability_report.missing_tools:
+                    details.append(f"missing tools: {', '.join(capability_report.missing_tools)}")
+                unready = [a.role for a in capability_report.audits if not a.ready]
+                if unready:
+                    details.append(f"failed capability audit: {', '.join(unready)}")
+                return AgentRun(
+                    text=f"Agent team cannot safely run this task ({'; '.join(details) or 'capability check failed'}).",
+                    allowed=True,
+                    completed=False,
+                    gate=gate,
+                    purpose=purpose,
+                    agent_calls=0,
+                    latency_ms=round((time.perf_counter() - t_start) * 1000.0, 3),
+                    verification_checks=("capability handshake failed before agent calls",),
+                    correlation_id=correlation_id,
+                    stop_reason="capability_mismatch",
+                    perception=perception,
+                    capabilities=capability_report,
+                )
 
         safe_context = minimize_context(context, max_chars=self.max_context_chars)
         criteria = "; ".join(purpose.success_criteria)
@@ -534,6 +617,7 @@ class AgentManager:
             stop_reason="completed",
             perception=perception,
             command_observations=tuple(observations),
+            capabilities=capability_report,
         )
 
 
@@ -541,6 +625,27 @@ class SimulatedPlanner:
     """Deterministic stand-in used to test orchestration without a live model."""
 
     role = "planner"
+
+    def describe_capabilities(self) -> AgentCapabilityCard:
+        return AgentCapabilityCard(
+            agent_id="simulated_planner",
+            role=self.role,
+            kind="simulated",
+            skills=(
+                SkillDescriptor(
+                    name="planning_template",
+                    description="Produce an ordered, reversible starter checklist anchored to user constraints.",
+                    origin="builtin_symbolic",
+                    domains=("planning",),
+                    confidence_basis="heuristic",
+                    deterministic=True,
+                    requires_network=False,
+                    limitations="Template-only plan; does not verify external state.",
+                ),
+            ),
+            tools=_core_tools("draft_plan"),
+            supports_structured_commands=True,
+        )
 
     def run(self, task: AgentTask) -> AgentResult:
         content = (
@@ -564,6 +669,27 @@ class SimulatedCritic:
     """A deterministic reviewer that identifies one useful completion criterion."""
 
     role = "critic"
+
+    def describe_capabilities(self) -> AgentCapabilityCard:
+        return AgentCapabilityCard(
+            agent_id="simulated_critic",
+            role=self.role,
+            kind="simulated",
+            skills=(
+                SkillDescriptor(
+                    name="proposal_review",
+                    description="Check draft plans against stated completion criteria.",
+                    origin="builtin_symbolic",
+                    domains=("planning", "evaluation"),
+                    confidence_basis="heuristic",
+                    deterministic=True,
+                    requires_network=False,
+                    limitations="Checks completion-criterion phrasing only.",
+                ),
+            ),
+            tools=_core_tools("review_proposal"),
+            supports_structured_commands=True,
+        )
 
     def run(self, task: AgentTask) -> AgentResult:
         if not task.prior_results:
@@ -601,6 +727,26 @@ class SimulatedSynthesizer:
     """Combines the simulated draft and review into one user-facing plan."""
 
     role = "synthesizer"
+
+    def describe_capabilities(self) -> AgentCapabilityCard:
+        return AgentCapabilityCard(
+            agent_id="simulated_synthesizer",
+            role=self.role,
+            kind="simulated",
+            skills=(
+                SkillDescriptor(
+                    name="plan_synthesis",
+                    description="Merge planner draft and critic review into a final checklist.",
+                    origin="builtin_symbolic",
+                    domains=("planning",),
+                    confidence_basis="heuristic",
+                    deterministic=True,
+                    requires_network=False,
+                ),
+            ),
+            tools=_core_tools("abstain_honestly"),
+            supports_structured_commands=True,
+        )
 
     def run(self, task: AgentTask) -> AgentResult:
         if len(task.prior_results) != 2:
@@ -643,6 +789,33 @@ class EntropyPlanner:
         self.policy = policy or SafetyPolicy()
         self.last_trace: GenerationTrace | None = None
         self.last_engine: FactorialLogicEngine | None = None
+
+    def describe_capabilities(self) -> AgentCapabilityCard:
+        return AgentCapabilityCard(
+            agent_id="entropy_planner",
+            role=self.role,
+            kind="entropy_dag",
+            skills=(
+                SkillDescriptor(
+                    name="sequence_entropy_dag",
+                    description="Learn MDL-pruned symbolic sequence rules with exact Shannon entropy, surprisal, and smoothing.",
+                    origin="builtin_symbolic",
+                    domains=("sequence", "information_theory"),
+                    confidence_basis="mdl_dag",
+                    deterministic=True,
+                    requires_network=False,
+                    limitations="Statistical predictability from token counts only; not factual truth.",
+                ),
+            ),
+            tools=_core_tools("predict_sequence", "escalate_request"),
+            supports_structured_commands=True,
+            metadata={
+                "tokenizer_mode": self.tokenizer_mode,
+                "max_depth": self.engine_config.max_depth,
+                "beam_width": self.engine_config.beam_width,
+                "entropy_gate_mode": self.engine_config.entropy_gate_mode,
+            },
+        )
 
     def run(self, task: AgentTask) -> AgentResult:
         corpus = self.train_text if (self.train_text and self.train_text.strip()) else task.request
@@ -707,6 +880,27 @@ class EntropyCritic:
 
     role = "critic"
 
+    def describe_capabilities(self) -> AgentCapabilityCard:
+        return AgentCapabilityCard(
+            agent_id="entropy_critic",
+            role=self.role,
+            kind="entropy_dag",
+            skills=(
+                SkillDescriptor(
+                    name="entropy_audit",
+                    description="Audit sequence proposals for ROOT backoff, high surprisal, and MDL support caveats.",
+                    origin="builtin_symbolic",
+                    domains=("evaluation", "information_theory"),
+                    confidence_basis="mdl_dag",
+                    deterministic=True,
+                    requires_network=False,
+                    limitations="Audits reported metrics only; does not verify external facts.",
+                ),
+            ),
+            tools=_core_tools("review_proposal"),
+            supports_structured_commands=True,
+        )
+
     def run(self, task: AgentTask) -> AgentResult:
         if not task.prior_results:
             finding = "Review: planner draft is missing; cannot audit metrics."
@@ -758,6 +952,26 @@ class EntropySynthesizer:
 
     role = "synthesizer"
 
+    def describe_capabilities(self) -> AgentCapabilityCard:
+        return AgentCapabilityCard(
+            agent_id="entropy_synthesizer",
+            role=self.role,
+            kind="entropy_dag",
+            skills=(
+                SkillDescriptor(
+                    name="entropy_synthesis",
+                    description="Combine entropy-DAG draft output and critic audit with explicit epistemic boundary notes.",
+                    origin="builtin_symbolic",
+                    domains=("sequence", "evaluation"),
+                    confidence_basis="mdl_dag",
+                    deterministic=True,
+                    requires_network=False,
+                ),
+            ),
+            tools=_core_tools("abstain_honestly"),
+            supports_structured_commands=True,
+        )
+
     def run(self, task: AgentTask) -> AgentResult:
         if len(task.prior_results) != 2:
             return AgentResult(
@@ -786,6 +1000,9 @@ def simulated_manager(
     max_calls: int = 3,
     timeout_seconds: float | None = None,
     block_on_injection: bool = False,
+    required_skills: tuple[str, ...] = (),
+    required_tools: tuple[str, ...] = (),
+    enforce_capabilities: bool = False,
 ) -> AgentManager:
     """Construct the built-in deterministic planner/critic/synthesizer workflow."""
     return AgentManager(
@@ -798,6 +1015,9 @@ def simulated_manager(
         timeout_seconds=timeout_seconds,
         task_type="planning",
         block_on_injection=block_on_injection,
+        required_skills=required_skills,
+        required_tools=required_tools,
+        enforce_capabilities=enforce_capabilities,
     )
 
 
@@ -812,6 +1032,9 @@ def entropy_manager(
     max_calls: int = 3,
     timeout_seconds: float | None = None,
     block_on_injection: bool = False,
+    required_skills: tuple[str, ...] = (),
+    required_tools: tuple[str, ...] = (),
+    enforce_capabilities: bool = False,
 ) -> tuple[AgentManager, EntropyPlanner]:
     """Construct a bounded 3-role workflow grounded in FactorialLogicEngine."""
     active_policy = policy or SafetyPolicy()
@@ -832,5 +1055,8 @@ def entropy_manager(
         timeout_seconds=timeout_seconds,
         task_type="sequence",
         block_on_injection=block_on_injection,
+        required_skills=required_skills,
+        required_tools=required_tools,
+        enforce_capabilities=enforce_capabilities,
     )
     return manager, planner
