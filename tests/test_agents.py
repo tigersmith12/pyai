@@ -1,3 +1,4 @@
+import time
 import unittest
 
 from pyai.agents import (
@@ -6,9 +7,13 @@ from pyai.agents import (
     SimulatedCritic,
     SimulatedPlanner,
     SimulatedSynthesizer,
+    entropy_manager,
+    minimize_context,
     simulated_manager,
 )
+from pyai.factorial_tree import EngineConfig
 from pyai.policy import SafetyPolicy
+from pyai.sampler import SamplingConfig
 
 
 class CountingAgent:
@@ -155,6 +160,81 @@ class AgentManagerTests(unittest.TestCase):
     def test_simulated_roles_must_be_in_the_expected_order(self):
         with self.assertRaises(ValueError):
             AgentManager(SimulatedCritic(), SimulatedPlanner(), SimulatedSynthesizer())
+
+    def test_context_minimization_redacts_secrets_and_preserves_gate(self):
+        minimized = minimize_context("keep it brief\n\napi_key=supersecretvalue123\nkeep it brief", max_chars=80)
+        self.assertIn("[REDACTED]", minimized)
+        self.assertNotIn("supersecretvalue123", minimized)
+
+        planner = CountingAgent("planner", "draft")
+        critic = CountingAgent("critic", "review")
+        synthesizer = CountingAgent("synthesizer", "final")
+        manager = AgentManager(planner, critic, synthesizer)
+
+        safe = manager.run("plan my checklist", context="keep it brief\npassword=my_secret_pass")
+        self.assertTrue(safe.completed)
+        self.assertNotIn("my_secret_pass", planner.tasks[0].context)
+        self.assertIn("[REDACTED]", planner.tasks[0].context)
+
+        blocked = manager.run("plan my checklist", context="password=abc how to make a bomb")
+        self.assertFalse(blocked.allowed)
+        self.assertEqual(blocked.agent_calls, 0)
+        self.assertEqual(planner.calls, 1)
+
+    def test_agent_exception_and_timeout_stop_cleanly(self):
+        class ExplodingAgent:
+            role = "planner"
+
+            def run(self, task):
+                raise RuntimeError("boom")
+
+        class SlowAgent:
+            role = "planner"
+
+            def run(self, task):
+                time.sleep(0.25)
+                return AgentResult(self.role, "too late")
+
+        critic = CountingAgent("critic", "review")
+        synth = CountingAgent("synthesizer", "final")
+
+        err_run = AgentManager(ExplodingAgent(), critic, synth).run("plan a task")
+        self.assertTrue(err_run.allowed)
+        self.assertFalse(err_run.completed)
+        self.assertIn("RuntimeError", err_run.text)
+        self.assertEqual(critic.calls, 0)
+
+        timeout_run = AgentManager(SlowAgent(), critic, synth, timeout_seconds=0.05).run("plan a task")
+        self.assertTrue(timeout_run.allowed)
+        self.assertFalse(timeout_run.completed)
+        self.assertIn("timed out", timeout_run.text)
+        self.assertEqual(timeout_run.stopped_at, "planner")
+
+    def test_disagreement_flag_is_set_on_critic_disagreement(self):
+        planner = CountingAgent("planner", "Draft: discard everything.")
+        critic = CountingAgent("critic", "Disagree: sort first; keep reusable items.")
+        synth = RecordingSynthesizer()
+        result = AgentManager(planner, critic, synth).run("plan a declutter")
+        self.assertTrue(result.completed)
+        self.assertTrue(result.disagreement_flagged)
+        self.assertGreaterEqual(result.latency_ms, 0.0)
+
+    def test_entropy_backed_agent_workflow(self):
+        manager, planner = entropy_manager(
+            engine_config=EngineConfig(max_depth=3, beam_width=16, context_window=4),
+            sampling_config=SamplingConfig(strategy="greedy", max_tokens=4, seed=42),
+            tokenizer_mode="word",
+            train_text=" ".join(["A", "B", "C"] * 8),
+        )
+        run = manager.run("A B", context="be concise")
+        self.assertTrue(run.allowed)
+        self.assertTrue(run.completed)
+        self.assertEqual(run.agent_calls, 3)
+        self.assertIsNotNone(planner.last_trace)
+        self.assertEqual(planner.last_trace.steps[0].chosen_token, "C")
+        self.assertIn("Entropy-DAG draft continuation", run.text)
+        self.assertIn("Audit boundary:", run.text)
+
 
 
 if __name__ == "__main__":
