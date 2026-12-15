@@ -65,6 +65,18 @@ from .protocol import (
     strip_reasoning_blocks,
 )
 from .sampler import ExecutionHarness, GenerationStep, GenerationTrace, SamplingConfig
+from .spelling import (
+    SpellingSuggestion,
+    SymSpellIndex,
+    build_sqlite_delete_index,
+    damerau_levenshtein,
+    generate_deletes,
+    has_sqlite_delete_index,
+    phonetic_key,
+    should_skip_token,
+    soundex,
+    suggest_from_sqlite,
+)
 from .tokenizer import Predicate, Tokenizer, canonicalize_predicates
 
 __all__ = [
@@ -113,6 +125,8 @@ __all__ = [
     "SamplingConfig",
     "Signal",
     "SkillDescriptor",
+    "SpellingSuggestion",
+    "SymSpellIndex",
     "TeamCapabilityReport",
     "Tokenizer",
     "ToolListResponse",
@@ -123,9 +137,11 @@ __all__ = [
     "build_english_wordnet_pack",
     "build_fts_index",
     "build_pos_lexicon_db",
+    "build_sqlite_delete_index",
     "build_wordnet_db",
     "builtin_assistant_skills",
     "canonicalize_predicates",
+    "damerau_levenshtein",
     "default_command_registry",
     "default_pack_registry",
     "discover_agent_capabilities",
@@ -133,15 +149,21 @@ __all__ = [
     "entropy_manager",
     "escape_delimiters",
     "fts_available",
+    "generate_deletes",
+    "has_sqlite_delete_index",
     "load_json_pack",
     "minimize_context",
     "new_correlation_id",
     "open_readonly_sqlite",
     "perceive",
+    "phonetic_key",
     "run_combinatorial_stress_test",
     "run_cross_entropy_benchmark",
     "run_full_benchmark",
     "search_fts_index",
+    "should_skip_token",
     "simulated_manager",
+    "soundex",
     "strip_reasoning_blocks",
+    "suggest_from_sqlite",
 ]

@@ -27,6 +27,7 @@ import sqlite3
 from typing import Any, Iterator
 
 from .packs import fts_available
+from .spelling import build_sqlite_delete_index
 
 _WN_POINTER_MAP: dict[str, str] = {
     "!": "antonym",
@@ -192,6 +193,7 @@ def build_pos_lexicon_db(
     *,
     fmt: str = "auto",
     max_rows: int | None = None,
+    build_deletes: bool = False,
     write_manifest: bool = True,
 ) -> dict[str, object]:
     """Stream a POS + inflection dataset into a normalized SQLite (+FTS5) pack DB."""
@@ -202,6 +204,7 @@ def build_pos_lexicon_db(
         out.unlink()
 
     use_fts = fts_available()
+    spell_vocab: dict[str, int] = {}
     conn = sqlite3.connect(str(out))
     try:
         conn.execute("PRAGMA journal_mode = OFF")
@@ -223,6 +226,9 @@ def build_pos_lexicon_db(
         total = 0
         for word, lemma, pos, feats in _iter_lexicon_rows(src, fmt):
             batch_rows.append((word, lemma, pos, feats))
+            if build_deletes:
+                spell_vocab[word] = spell_vocab.get(word, 0) + 1
+                spell_vocab[lemma] = spell_vocab.get(lemma, 0) + 1
             if use_fts:
                 batch_docs.append((f"lex:{total}", "lexicon", word, f"{lemma} {pos} {feats}"))
             total += 1
@@ -239,6 +245,9 @@ def build_pos_lexicon_db(
             conn.executemany("INSERT INTO lexicon_entries VALUES (?, ?, ?, ?)", batch_rows)
         if use_fts and batch_docs:
             conn.executemany("INSERT INTO pack_docs VALUES (?, ?, ?, ?)", batch_docs)
+        spell_stats: dict[str, int] = {}
+        if build_deletes:
+            spell_stats = build_sqlite_delete_index(conn, spell_vocab)
         conn.commit()
     finally:
         conn.close()
@@ -267,7 +276,7 @@ def build_pos_lexicon_db(
             ],
             "commands": [],
             "checks": [],
-            "data": {"row_count": total, "fts5": use_fts},
+            "data": {"row_count": total, "fts5": use_fts, "delete_index": build_deletes},
         }
         mp = out.with_suffix(".json")
         mp.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
@@ -278,6 +287,8 @@ def build_pos_lexicon_db(
         "manifest_path": manifest_path,
         "rows_indexed": total,
         "fts5": use_fts,
+        "delete_index": build_deletes,
+        "spell_words_indexed": spell_stats.get("words_indexed", 0),
         "size_bytes": out.stat().st_size,
     }
 
@@ -527,6 +538,7 @@ def main(argv: list[str] | None = None) -> int:
     lex.add_argument("--out", default="local_packs/english_lexicon.db", help="Output SQLite DB path.")
     lex.add_argument("--format", choices=("auto", "tsv", "csv", "unimorph", "jsonl", "json"), default="auto")
     lex.add_argument("--max-rows", type=int, default=None)
+    lex.add_argument("--build-deletes", action="store_true", help="Also build portable SQLite SymSpell delete index tables.")
 
     wn = sub.add_parser("wordnet", help="Build SQLite+FTS5 WordNet pack from dict dir (data.*) or JSONL.")
     wn.add_argument("--input", required=True, help="Path to WordNet dict directory, data.* file, or JSONL.")
@@ -535,7 +547,13 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     if args.kind == "lexicon":
-        stats = build_pos_lexicon_db(args.input, args.out, fmt=args.format, max_rows=args.max_rows)
+        stats = build_pos_lexicon_db(
+            args.input,
+            args.out,
+            fmt=args.format,
+            max_rows=args.max_rows,
+            build_deletes=args.build_deletes,
+        )
     else:
         stats = build_wordnet_db(args.input, args.out, max_synsets=args.max_synsets)
     print(json.dumps(stats, indent=2))

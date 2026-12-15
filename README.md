@@ -62,7 +62,7 @@ PyAI uses **modular single-domain packs** (`pyai/packs.py`) rather than one mono
 ### Built-in Starter Packs (Committed, Pure Data JSON + Stdlib)
 
 - **`english_taxonomy`** (`pyai/data/english_taxonomy.json`, `pyai/english_taxonomy.py`): POS, phrases, clauses/sentences, registers, morphology, semantic relations, starter word classification, surface text profiling, and FTS5 search.
-- **`english_lexicon`** (`pyai/data/english_lexicon.json`, `pyai/english_lexicon.py`): Core closed-class words, ~95 irregular verb paradigms, irregular nouns/adjectives, deterministic inflection & lemmatization rules. Auto-upgrades to `local_packs/english_lexicon.db` when compiled locally.
+- **`english_lexicon`** (`pyai/data/english_lexicon.json`, `pyai/english_lexicon.py`, `pyai/spelling.py`): Core closed-class words, ~95 irregular verb paradigms, irregular nouns/adjectives, deterministic inflection & lemmatization rules, plus pure-stdlib spelling suggestions (`suggest_spelling`: SymSpell delete index, Damerau–Levenshtein distance, Soundex/digraph phonetic fallback, skip guardrails, optional entropy-DAG surprisal tie-breaker). Auto-upgrades to `local_packs/english_lexicon.db` (pass `--build-deletes` to `pyai.lexicon_builder lexicon`) when compiled locally.
 - **`english_wordnet`** (`pyai/data/english_wordnet.json`, `pyai/english_wordnet.py`): Starter WordNet-style semantic graph (synsets, glosses, examples, hypernym/hyponym/antonym/meronym/holonym links, lowest-common-hypernym similarity). Auto-upgrades to `local_packs/english_wordnet.db` when compiled locally.
 
 ### Creating Custom Packs

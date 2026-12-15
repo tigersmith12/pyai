@@ -26,6 +26,16 @@
       "deterministic": true,
       "requires_network": false,
       "limitations": "Rule-based spelling transformations may over-regularize rare borrowings."
+    },
+    {
+      "name": "english_spelling_suggestion",
+      "description": "Suggest candidate corrections for misspelled words using symmetric deletes, Damerau-Levenshtein distance, and phonetic fallback.",
+      "origin": "domain_pack",
+      "domains": ["english", "linguistics", "writing"],
+      "confidence_basis": "exact_rule",
+      "deterministic": true,
+      "requires_network": false,
+      "limitations": "Returns suggestions only (never silently overwrites); skips numbers, URLs, contractions, code identifiers, and capitalized proper nouns."
     }
   ],
   "commands": [
@@ -79,6 +89,21 @@
         {"name": "query", "arg_type": "str", "required": true, "description": "Search query.", "max_length": 120},
         {"name": "limit", "arg_type": "int", "required": false, "description": "Max matches.", "min_value": 1, "max_value": 25}
       ]
+    },
+    {
+      "name": "suggest_spelling",
+      "purpose": "Suggest ranked spelling corrections for one token without rewriting raw input.",
+      "when_to_use": "When a lowercase alphabetic word is unrecognized and candidate typos are helpful.",
+      "when_not_to_use": "For numbers, URLs, contractions, code identifiers, or silently bypassing SafetyPolicy.",
+      "side_effect": "read",
+      "idempotent": true,
+      "requires_approval": false,
+      "args": [
+        {"name": "word", "arg_type": "str", "required": true, "description": "Token to check for misspellings.", "max_length": 64},
+        {"name": "max_distance", "arg_type": "int", "required": false, "description": "Max Damerau-Levenshtein distance.", "min_value": 1, "max_value": 2},
+        {"name": "limit", "arg_type": "int", "required": false, "description": "Max suggestions.", "min_value": 1, "max_value": 10},
+        {"name": "include_phonetic", "arg_type": "bool", "required": false, "description": "Enable Soundex/digraph fallback."}
+      ]
     }
   ],
   "checks": [
@@ -123,6 +148,28 @@
       "args": {"query": "think", "limit": 5},
       "expect_status": "ok",
       "summary_contains": ["Found"]
+    },
+    {
+      "name": "suggest_transposition_teh",
+      "command": "suggest_spelling",
+      "args": {"word": "teh", "limit": 5},
+      "expect_status": "ok",
+      "summary_contains": ["the"],
+      "data_equals": {"skipped": false}
+    },
+    {
+      "name": "suggest_skips_url",
+      "command": "suggest_spelling",
+      "args": {"word": "https://example.com"},
+      "expect_status": "ok",
+      "data_equals": {"skipped": true, "skip_reason": "url_or_email"}
+    },
+    {
+      "name": "suggest_exact_word",
+      "command": "suggest_spelling",
+      "args": {"word": "language"},
+      "expect_status": "ok",
+      "data_equals": {"skipped": false, "exact_match": true}
     }
   ],
   "data": {

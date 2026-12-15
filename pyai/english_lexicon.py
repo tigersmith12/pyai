@@ -28,6 +28,12 @@ from .packs import (
     open_readonly_sqlite,
     search_fts_index,
 )
+from .spelling import (
+    SymSpellIndex,
+    has_sqlite_delete_index,
+    should_skip_token,
+    suggest_from_sqlite,
+)
 
 _DATA_PATH = Path(__file__).resolve().parent / "data" / "english_lexicon.json"
 _DEFAULT_LOCAL_DB = Path("local_packs") / "english_lexicon.db"
@@ -361,6 +367,106 @@ def _handle_search(args: dict[str, Any], data: dict[str, Any]) -> tuple[str, dic
     }
 
 
+def _collect_starter_vocab(data: dict[str, Any]) -> dict[str, int]:
+    """Collect starter lexicon vocabulary with simple higher weight on core words."""
+    vocab: dict[str, int] = {}
+    for word in data.get("core_words", {}):
+        vocab[str(word).lower()] = 3
+    for lemma, forms in data.get("irregular_verbs", {}).items():
+        vocab[str(lemma).lower()] = max(vocab.get(str(lemma).lower(), 0), 2)
+        for slot, val in forms.items():
+            if slot == "extra":
+                for ex in val:
+                    vocab[str(ex).lower()] = max(vocab.get(str(ex).lower(), 0), 2)
+            else:
+                vocab[str(val).lower()] = max(vocab.get(str(val).lower(), 0), 2)
+    for lemma, plural in data.get("irregular_nouns", {}).items():
+        vocab[str(lemma).lower()] = max(vocab.get(str(lemma).lower(), 0), 2)
+        vocab[str(plural).lower()] = max(vocab.get(str(plural).lower(), 0), 2)
+    for lemma, forms in data.get("irregular_adjectives", {}).items():
+        vocab[str(lemma).lower()] = max(vocab.get(str(lemma).lower(), 0), 2)
+        for val in forms.values():
+            vocab[str(val).lower()] = max(vocab.get(str(val).lower(), 0), 2)
+    return vocab
+
+
+def _handle_suggest_spelling(args: dict[str, Any], data: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    raw_word = str(args["word"]).strip()
+    max_distance = int(args.get("max_distance", 2))
+    limit = int(args.get("limit", 5))
+    include_phonetic = bool(args.get("include_phonetic", True))
+
+    skip_reason = should_skip_token(raw_word)
+    if skip_reason is not None:
+        return (
+            f"Skipped spelling suggestion for {raw_word!r} (reason={skip_reason}).",
+            {
+                "word": raw_word,
+                "skipped": True,
+                "skip_reason": skip_reason,
+                "exact_match": False,
+                "source": "guardrail",
+                "suggestions": [],
+            },
+        )
+
+    db_path = _local_db_path(data)
+    if db_path is not None:
+        conn = open_readonly_sqlite(db_path)
+        try:
+            if has_sqlite_delete_index(conn):
+                suggestions = suggest_from_sqlite(
+                    conn,
+                    raw_word,
+                    max_distance=max_distance,
+                    max_results=limit,
+                    include_phonetic=include_phonetic,
+                )
+                source = "local_db_symspell"
+                exact = bool(suggestions and suggestions[0].method == "exact")
+                if exact:
+                    summary = f"{raw_word!r} is spelled as a known lexicon word (source={source})."
+                elif suggestions:
+                    top = ", ".join(s.word for s in suggestions)
+                    summary = f"Suggestions for {raw_word!r}: {top} (source={source})."
+                else:
+                    summary = f"No close spelling suggestion found for {raw_word!r} (source={source})."
+                return summary, {
+                    "word": raw_word,
+                    "skipped": False,
+                    "exact_match": exact,
+                    "source": source,
+                    "suggestions": [s.to_dict() for s in suggestions],
+                }
+        finally:
+            conn.close()
+
+    index = SymSpellIndex(max_distance=2)
+    index.build(_collect_starter_vocab(data))
+    suggestions = index.suggest(
+        raw_word,
+        max_distance=max_distance,
+        max_results=limit,
+        include_phonetic=include_phonetic,
+    )
+    source = "starter_symspell"
+    exact = bool(suggestions and suggestions[0].method == "exact")
+    if exact:
+        summary = f"{raw_word!r} is spelled as a known lexicon word (source={source})."
+    elif suggestions:
+        top = ", ".join(s.word for s in suggestions)
+        summary = f"Suggestions for {raw_word!r}: {top} (source={source})."
+    else:
+        summary = f"No close spelling suggestion found for {raw_word!r} (source={source})."
+    return summary, {
+        "word": raw_word,
+        "skipped": False,
+        "exact_match": exact,
+        "source": source,
+        "suggestions": [s.to_dict() for s in suggestions],
+    }
+
+
 def build_english_lexicon_pack(
     *,
     data_path: str | Path | None = None,
@@ -372,6 +478,7 @@ def build_english_lexicon_pack(
         "lemmatize_word": _handle_lemmatize,
         "inflect_word": _handle_inflect,
         "search_lexicon": _handle_search,
+        "suggest_spelling": _handle_suggest_spelling,
     }
     pack = load_json_pack(
         _DATA_PATH if data_path is None else data_path,
