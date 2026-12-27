@@ -52,3 +52,7 @@ Supported operating modes (`--mode`):
 - **Greedy pruning horizon limits:** level-wise beam width $W$ and single-branch $\Delta H$ pruning can drop synergistic multi-way rules (e.g. 3-way parity/XOR) before the informative conjunction is formed. Similarly, a noisy sub-regime inside a mixed parent rule can have higher child entropy than its parent even when the full partition split reduces weighted conditional entropy.
 - **Order-invariant predicate redundancy:** syntactic canonicalization eliminates commutativity, idempotence, double negation, and exact/class entailment duplicates, yet data-dependent aliases (e.g. `exact(-3)='='` vs. `class(-3)=OP` when `'='` is the only operator) and deeper semantic aliases (`cycle` vs. `offset_eq`) can still coexist.
 - **Symbolic safety & epistemic boundaries:** explicit deny-list rules and low cross-entropy are auditable diagnostics, not moral judgment, security boundaries, or guarantees of factual truth.
+
+## License
+
+This project is licensed under **MITNC-1.0** (MIT + No Claude) — see [`LICENSE`](LICENSE) (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`). MITNC-1.0 is **source-available, not OSI-approved open source**: the Open Source Definition forbids discrimination against specific persons or groups, so GitHub displays it as a custom license. The license applies only to the original contents of this repository; third-party software, dependencies, and any upstream license notices retain their own licenses and are not claimed under MITNC-1.0.
